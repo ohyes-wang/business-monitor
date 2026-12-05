@@ -217,3 +217,45 @@ async def test_real_webhook_post_templates(tmp_path: Path) -> None:
         await storage.close()
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_webhook_notifier_disables_env_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from backend.core.schema import AlertEvent
+
+    seen_trust_env: list[bool | None] = []
+
+    class _DummyResp:
+        def raise_for_status(self) -> None:
+            return None
+
+    class _DummyClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            seen_trust_env.append(kwargs.get("trust_env"))
+
+        async def __aenter__(self) -> "_DummyClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, json: Any = None) -> _DummyResp:
+            return _DummyResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _DummyClient)
+    notifier = WebhookNotifier([
+        WebhookConfig(name="test", enabled=True, url="https://hooks.example.invalid/notify", template="generic"),
+    ])
+    event = AlertEvent(
+        module_id="site_a",
+        category=ModuleCategory.WEBSITE,
+        level=AlertLevel.ERROR,
+        fingerprint="http_timeout",
+        message="timeout",
+        created_at=int(time.time()),
+    )
+    sent = await notifier.send_alert(event, "测试网站")
+    assert sent == 1
+    assert seen_trust_env == [False]
+

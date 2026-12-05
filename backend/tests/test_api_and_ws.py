@@ -167,3 +167,16 @@ def test_httpx_logs_keep_origin_and_status_without_url_credentials(tmp_path: Pat
         assert response.status_code == 200
     assert 'HTTP Request: GET https://example.invalid "HTTP/1.1 200"' in caplog.text
     assert all(secret not in caplog.text for secret in parts)
+
+
+def test_cors_allows_tauri_and_blocks_external_origins(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with TestClient(app) as client:
+        allowed = client.get("/health", headers={"Origin": "http://tauri.localhost"})
+        assert allowed.status_code == 200
+        assert allowed.headers.get("access-control-allow-origin") == "http://tauri.localhost"
+
+        blocked = client.get("/health", headers={"Origin": "https://evil.example.invalid"})
+        assert blocked.status_code == 200
+        assert "access-control-allow-origin" not in blocked.headers
+

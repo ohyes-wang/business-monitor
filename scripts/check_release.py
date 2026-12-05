@@ -27,7 +27,36 @@ CREDENTIAL = re.compile(
     rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
     rb"https?://[^ \x22\x27<>\r\n]{1,200}[?&](?:token|key|access_token)=[A-Za-z0-9_-]{20,}", re.I,
 )
-MACHINE_PATH = re.compile(rb"[A-Z]:[/\\](?:Users|GitRepos)[/\\][^/\\\s\x00]+[/\\]", re.I)
+MACHINE_PATH = re.compile(
+    rb"[A-Z]:[/\\](?:Users|GitRepos|Projects|Work|Workspace|Dev|Code|Repos)[/\\][^/\\\s\x00|()\[\]\"\x27]+[/\\]|"
+    rb"(?:/Users/|/home/)[^/\s\x00|()\[\]\"\x27]+/",
+    re.I,
+)
+FIRST_PARTY_PY_PREFIXES = (
+    "installer/python/backend",
+    "installer/python/agent_probe",
+    "installer/sidecar/sidecar_entry",
+)
+
+
+def _local_path_markers() -> list[bytes]:
+    roots: list[str] = [str(ROOT)]
+    for env_key in ("USERPROFILE", "HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            roots.append(val)
+    markers: list[bytes] = []
+    seen: set[bytes] = set()
+    for raw in roots:
+        norm = raw.rstrip("/\\").lower()
+        if len(norm) < 4:
+            continue
+        for sep in ("/", "\\"):
+            candidate = norm.replace("\\", sep).replace("/", sep).encode("utf-8", errors="ignore")
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                markers.append(candidate)
+    return markers
 
 
 def git(*args: str) -> bytes:
@@ -124,8 +153,7 @@ def main():
     markers = [marker.lower().encode(encoding) for marker in markers for encoding in ("utf-8", "utf-16-le")]
     errors = []
     upstream_paths = set()
-    profile = os.environ.get("USERPROFILE", "").lower()
-    profile_bytes = [profile.replace("\\", sep).encode() for sep in ("/", "\\")] if profile else []
+    local_markers = _local_path_markers()
 
     def check(location, content, binary=False):
         if not location.startswith("installer/python/") and (PRIVATE_FILE.search(location.replace("\\", "/")) or PurePosixPath(location).name in ("app.yaml", "modules.yaml")):
@@ -133,10 +161,16 @@ def main():
         if CREDENTIAL.search(content):
             errors.append((location, "credential pattern"))
         path_data = content.replace(b"\0", b"").lower() if binary else content.lower()
-        if MACHINE_PATH.search(path_data):
-            if location.startswith(("installer/sidecar/", "installer/python/")) and not any(
-                marker in path_data for marker in profile_bytes
-            ) and b":\\gitrepos\\" not in path_data:
+        has_local_marker = any(marker in path_data for marker in local_markers)
+        has_gitrepos = b":\\gitrepos\\" in path_data or b":/gitrepos/" in path_data
+        if has_local_marker or MACHINE_PATH.search(path_data):
+            is_first_party = location.startswith(FIRST_PARTY_PY_PREFIXES)
+            if (
+                location.startswith(("installer/sidecar/", "installer/python/"))
+                and not is_first_party
+                and not has_local_marker
+                and not has_gitrepos
+            ):
                 upstream_paths.add(location)
             else:
                 errors.append((location, "machine path"))

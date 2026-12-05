@@ -26,9 +26,11 @@ if ($OutputRoot) {
 
 $previousPyInstallerConfigDir = $env:PYINSTALLER_CONFIG_DIR
 try {
-    if ($OutputRoot) {
-        # --clean 也会清理 PyInstaller 缓存，隔离构建使用自己的缓存目录。
-        $env:PYINSTALLER_CONFIG_DIR = Join-Path $OutputRoot 'cache'
+    # --clean 也会清理 PyInstaller 缓存，统一使用工作目录内的隔离缓存，避免写入或引用用户目录路径。
+    $env:PYINSTALLER_CONFIG_DIR = if ($OutputRoot) {
+        Join-Path $OutputRoot 'cache'
+    } else {
+        Join-Path $workDir 'cache'
     }
 
     & $py -m PyInstaller `
@@ -40,7 +42,7 @@ try {
         --distpath $outDir `
         --workpath $workDir `
         --specpath $specDir `
-        --paths $root `
+        --paths "." `
         --hidden-import "uvicorn.logging" `
         --hidden-import "uvicorn.loops.auto" `
         --hidden-import "uvicorn.protocols.http.auto" `
@@ -51,15 +53,13 @@ try {
         --hidden-import "aiosqlite" `
         --hidden-import "backend.plugin_api" `
         --collect-submodules "backend.plugins" `
-        (Join-Path $root "backend\sidecar_entry.py")
+        "backend\sidecar_entry.py"
 
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
 } finally {
-    if ($OutputRoot) {
-        $env:PYINSTALLER_CONFIG_DIR = $previousPyInstallerConfigDir
-    }
+    $env:PYINSTALLER_CONFIG_DIR = $previousPyInstallerConfigDir
 }
 
 Write-Output "Sidecar built: $(Join-Path $outDir "$sidecarName.exe")"

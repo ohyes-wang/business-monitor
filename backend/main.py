@@ -218,10 +218,16 @@ def create_app(
         return JSONResponse(status_code=422, content={"detail": sanitized_errors})
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=[
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "http://localhost:1420",
+            "http://127.0.0.1:1420",
+        ],
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Local-Token"],
     )
 
     def verify_local_token(x_local_token: Optional[str] = Header(default=None)) -> None:

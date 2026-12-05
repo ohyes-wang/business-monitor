@@ -266,6 +266,7 @@ async def test_http_error_details_never_repeat_authenticated_request_data(monkey
     native_client = httpx.AsyncClient
 
     def mock_client(*args, **kwargs):
+        assert kwargs.get("trust_env") is False
         return native_client(*args, **kwargs, transport=httpx.MockTransport(fail))
 
     monkeypatch.setattr(httpx, "AsyncClient", mock_client)

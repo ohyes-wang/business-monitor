@@ -542,3 +542,63 @@ async def test_12_nodes_concurrent_scheduler(tmp_path: Path) -> None:
             srv.shutdown()
             srv.server_close()
             col.stop()
+
+
+@pytest.mark.asyncio
+async def test_server_node_strips_site_url_secrets_and_raw_error_details(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    signed_secret = "probe-query-canary-987654"
+    internal_host = "198.51.100.77"
+
+    async def fail_get(*_args: Any, **_kwargs: Any) -> Any:
+        raise httpx.ConnectError(f"failed connecting to https://probe.example.invalid/metrics?sig={signed_secret}")
+
+    class _FailClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FailClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            return await fail_get(*args, **kwargs)
+
+    async def fake_open_connection(_host: str, _port: int) -> Any:
+        raise OSError(f"cannot reach {internal_host}:9443")
+
+    async def fake_check_site(site_id: str, url: str, timeout_sec: float) -> SiteCheckResult:
+        return SiteCheckResult(site_id, url, 200, 12.0, None)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FailClient)
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+    monkeypatch.setattr(server_node, "check_site", fake_check_site)
+
+    plugin = ServerNodePlugin(
+        "srv_redacted",
+        "脱敏回归节点",
+        {
+            "category": "server",
+            "poll_interval_sec": 30,
+            "timeout_sec": 5,
+            "params": {
+                "probe": {"url": f"https://probe.example.invalid/metrics?sig={signed_secret}", "timeout_sec": 2},
+                "tcp_check": {"enabled": True, "host": internal_host, "port": 9443, "timeout_sec": 1},
+                "site_checks": [
+                    {"id": "main", "url": f"https://user:pass@site.example.invalid/status?token={signed_secret}#frag"},
+                ],
+            },
+        },
+        secret_store=None,
+    )
+    snap = await plugin.poll()
+    dumped = json.dumps(snap, ensure_ascii=False)
+    assert signed_secret not in dumped
+    assert "user:pass" not in dumped
+    assert internal_host not in dumped
+    metrics = {m["key"]: m["value"] for m in snap["detail"]["metrics"]}
+    assert metrics["site_main_url"] == "https://site.example.invalid/status"
+

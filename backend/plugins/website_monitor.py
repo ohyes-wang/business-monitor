@@ -93,6 +93,7 @@ class WebsiteMonitorPlugin(BaseMonitorPlugin):
                 follow_redirects=self.follow_redirects,
                 max_redirects=self.max_redirects,
                 timeout=self.timeout_sec,
+                trust_env=False,
             ) as client:
                 resp = await client.get(self.url, headers=req_headers)
                 latency_ms = round((time.perf_counter() - start_ts) * 1000.0, 1)
