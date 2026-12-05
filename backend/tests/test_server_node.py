@@ -13,8 +13,8 @@ from typing import Any
 import pytest
 
 from agent_probe.server_probe import create_probe_server
-from backend.core.scheduler import MonitorScheduler
-from backend.core.schema import ModuleSnapshot, ModuleStatus
+from backend.core.scheduler import MonitorScheduler, StoredModuleSnapshot
+from backend.core.schema import CollectionDiagnostics, MetricItem, ModuleDetail, ModuleSnapshot, ModuleStatus, ModuleSummary
 from backend.core.storage import AsyncStorage
 from backend.core.ws_hub import WebSocketHub
 from backend.plugins import server_node
@@ -602,3 +602,41 @@ async def test_server_node_strips_site_url_secrets_and_raw_error_details(monkeyp
     metrics = {m["key"]: m["value"] for m in snap["detail"]["metrics"]}
     assert metrics["site_main_url"] == "https://site.example.invalid/status"
 
+
+@pytest.mark.asyncio
+async def test_restoring_server_cache_hides_historical_network_credentials(tmp_path: Path) -> None:
+    module_id = "cached_server_fixture"
+    url = "https://user:pass@site.example.invalid/check?sig=signature-fixture#secret-fragment"
+    config = {
+        "category": "server", "poll_interval_sec": 60,
+        "params": {"site_checks": [{"id": "main", "url": url}]},
+    }
+    plugin = ServerNodePlugin(module_id, "测试节点", config, secret_store=None)
+    old_snapshot = ModuleSnapshot(
+        module_id=module_id, name=plugin.name, category="server",
+        status="ok", updated_at=int(time.time()), poll_interval_sec=60,
+        summary=ModuleSummary(badge_label="CPU", badge_value="10%", alert_level="ok"),
+        detail=ModuleDetail(
+            metrics=[MetricItem(key="site_main_url", label="站点", value=url)],
+            raw_error="旧探针故障 https://probe.example.invalid/check?key=echoed-fixture",
+        ),
+    )
+    cached = StoredModuleSnapshot(
+        plugin_type=plugin.plugin_type, snapshot=old_snapshot,
+        collection=CollectionDiagnostics(result="success"), next_poll_at=time.time() + 45,
+    )
+    storage = AsyncStorage(tmp_path / "cached-history.db")
+    await storage.init()
+    key = f"snapshot:{module_id}"
+    original = cached.model_dump_json()
+    await storage.set_kv(key, original)
+    scheduler = MonitorScheduler([plugin], storage, WebSocketHub())
+    try:
+        await scheduler.start()
+        restored, = scheduler.get_snapshots()
+        assert restored.detail.metrics[0].value == "https://site.example.invalid/check"
+        assert restored.detail.raw_error is None
+        assert await storage.get_kv(key) == original
+    finally:
+        await scheduler.stop()
+        await storage.close()

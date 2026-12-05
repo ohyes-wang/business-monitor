@@ -11,10 +11,18 @@ from typing import Optional
 import aiosqlite
 
 from backend.core.history_plot import plot_history
+from backend.core.redaction import redact_legacy_website_alert
 from backend.core.schema import AlertEvent, AlertLevel, Incident, IncidentObservation, MetricItem, ModuleCategory
 
 
 _INCIDENT_CENTER_CLEARED_THROUGH = "incident_center:cleared_through_id"
+
+
+def _event_fields(row: aiosqlite.Row) -> dict:
+    fields = dict(row)
+    if fields["category"] == ModuleCategory.WEBSITE:
+        fields["message"] = redact_legacy_website_alert(fields["message"])
+    return fields
 
 
 class AsyncStorage:
@@ -291,19 +299,7 @@ class AsyncStorage:
             (max(1, min(limit, 500)),),
         ) as cursor:
             rows = await cursor.fetchall()
-        return [
-            AlertEvent(
-                id=row["id"],
-                module_id=row["module_id"],
-                category=ModuleCategory(row["category"]),
-                level=AlertLevel(row["level"]),
-                fingerprint=row["fingerprint"],
-                message=row["message"],
-                created_at=row["created_at"],
-                acked_at=row["acked_at"],
-            )
-            for row in rows
-        ]
+        return [AlertEvent(**_event_fields(row)) for row in rows]
 
     async def ack_alert(self, alert_id: int) -> bool:
         now = int(time.time())
@@ -357,7 +353,7 @@ class AsyncStorage:
                      observation.message, observed_at, observed_at, dismissed_at,
                      count_observation, count_observation, count_observation, int(count_observation)),
                 ) as cursor:
-                    incident = Incident(**dict(await cursor.fetchone()))
+                    incident = Incident(**_event_fields(await cursor.fetchone()))
                     updates.append(incident)
                 if count_observation and observed_at == incident.last_seen_at:
                     # Only scope transitions get their own timestamp. A single incident keeps its id and dismissal.
@@ -387,7 +383,7 @@ class AsyncStorage:
                     f"UPDATE incidents SET resolved_at = MAX(?, last_seen_at) WHERE {where} RETURNING *",
                     (observed_at, module_id, *fingerprints),
                 ) as cursor:
-                    updates.extend(Incident(**dict(row)) for row in await cursor.fetchall())
+                    updates.extend(Incident(**_event_fields(row)) for row in await cursor.fetchall())
         return updates
 
     async def dismiss_incidents(
@@ -416,7 +412,7 @@ class AsyncStorage:
                 """,
                 (dismissed_at, module_id, *sorted(fingerprints)),
             ) as cursor:
-                return [Incident(**dict(row)) for row in await cursor.fetchall()]
+                return [Incident(**_event_fields(row)) for row in await cursor.fetchall()]
 
     async def list_incidents(self, limit: int = 100) -> list[Incident]:
         # Readers see either the previous or the completed update for the whole module.
@@ -437,7 +433,7 @@ class AsyncStorage:
             """,
             (after_id, max(1, min(limit, 500))),
         ) as cursor:
-            return [Incident(**dict(row)) for row in await cursor.fetchall()]
+            return [Incident(**_event_fields(row)) for row in await cursor.fetchall()]
 
     async def clear_incident_center(self) -> int:
         """Hide existing incident IDs in the center while retaining each episode and its updates."""
@@ -480,7 +476,7 @@ class AsyncStorage:
             (module_id, end, start, end, start),
         ) as cursor:
             return [
-                {"incident": Incident(**dict(row)), "start_at": row["start_at"], "end_at": row["end_at"],
+                {"incident": Incident(**_event_fields(row)), "start_at": row["start_at"], "end_at": row["end_at"],
                  "metric_keys": json.loads(row["scope_keys"])}
                 for row in await cursor.fetchall()
             ]

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Child, Command, Stdio};
@@ -49,7 +49,8 @@ struct AppYamlRoot {
 
 #[derive(Debug, Deserialize)]
 struct ServerYaml {
-    host: Option<String>,
+    #[serde(default = "default_backend_host")]
+    host: String,
     port: Option<u16>,
 }
 
@@ -108,12 +109,6 @@ struct RuntimePaths {
 struct JobHandle(HANDLE);
 
 #[cfg(target_os = "windows")]
-unsafe impl Send for JobHandle {}
-
-#[cfg(target_os = "windows")]
-unsafe impl Sync for JobHandle {}
-
-#[cfg(target_os = "windows")]
 impl Drop for JobHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -128,6 +123,9 @@ impl Drop for JobHandle {
 struct BackendProcess {
     #[cfg(target_os = "windows")]
     handle: HANDLE,
+    // Dropping this attempt closes the job and reaps any workers left by its launcher.
+    #[cfg(target_os = "windows")]
+    _job: JobHandle,
     #[cfg(not(target_os = "windows"))]
     child: Child,
 }
@@ -192,12 +190,9 @@ struct AppState {
     backend_ready: AtomicBool,
     backend_instance: String,
     runtime: Mutex<RuntimePaths>,
-    host: Mutex<String>,
     port: Mutex<u16>,
     token: String,
     backend_child: Mutex<Option<BackendProcess>>,
-    #[cfg(target_os = "windows")]
-    job_handle: Mutex<Option<JobHandle>>,
     shutting_down: AtomicBool,
     hud_pos_restored: AtomicBool,
     pending_hud_pos: Mutex<Option<(i32, i32, Instant)>>,
@@ -217,14 +212,8 @@ fn get_runtime_paths(state: &AppState) -> RuntimePaths {
         .clone()
 }
 
-fn get_host_port(state: &AppState) -> (String, u16) {
-    let host = state
-        .host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let port = *state.port.lock().unwrap_or_else(|p| p.into_inner());
-    (host, port)
+fn get_port(state: &AppState) -> u16 {
+    *state.port.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn find_project_root_opt() -> Option<PathBuf> {
@@ -352,8 +341,31 @@ fn detect_runtime_paths(resource_dir: Option<PathBuf>) -> RuntimePaths {
     }
 }
 
-fn load_runtime_settings(runtime: &RuntimePaths) -> (String, u16, String) {
-    let mut host = "127.0.0.1".to_string();
+fn default_backend_host() -> String {
+    Ipv4Addr::LOCALHOST.to_string()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    host.eq_ignore_ascii_case("localhost") || match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn show_config_error(message: &str) {
+    eprintln!("{message}");
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let title: Vec<u16> = "业务监控台启动失败\0".encode_utf16().collect();
+        let body: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR); }
+    }
+}
+
+fn load_runtime_settings(runtime: &RuntimePaths) -> Result<(u16, String), &'static str> {
     let mut port: u16 = 18776;
     let mut hotkey = "Ctrl+Alt+M".to_string();
 
@@ -367,25 +379,20 @@ fn load_runtime_settings(runtime: &RuntimePaths) -> (String, u16, String) {
 
     let chosen = candidates.into_iter().find(|p| p.exists());
     if let Some(path) = chosen {
-        if let Ok(content) = fs::read_to_string(path) {
-            if let Ok(parsed) = serde_yaml::from_str::<AppYamlRoot>(&content) {
-                if let Some(srv) = parsed.server {
-                    if let Some(h) = srv.host {
-                        if !h.is_empty() {
-                            host = h;
-                        }
-                    }
-                    if let Some(p) = srv.port {
-                        port = p;
-                    }
+        let content = fs::read_to_string(path).map_err(|_| "无法读取 app.yaml，请检查文件权限。")?;
+        let parsed = serde_yaml::from_str::<Option<AppYamlRoot>>(&content)
+            .map_err(|_| "无法解析 app.yaml，请检查 server.host、端口及 YAML 格式。")?;
+        if let Some(parsed) = parsed {
+            if let Some(srv) = parsed.server {
+                if !is_loopback_host(&srv.host) {
+                    return Err("app.yaml 的 server.host 必须是本机回环地址，请设置为 127.0.0.1。");
                 }
-                if let Some(ui) = parsed.ui {
-                    if let Some(hk) = ui.dashboard_hotkey {
-                        if !hk.is_empty() {
-                            hotkey = hk;
-                        }
-                    }
+                if let Some(p) = srv.port {
+                    port = p;
                 }
+            }
+            if let Some(hk) = parsed.ui.and_then(|ui| ui.dashboard_hotkey).filter(|hk| !hk.is_empty()) {
+                hotkey = hk;
             }
         }
     }
@@ -396,7 +403,7 @@ fn load_runtime_settings(runtime: &RuntimePaths) -> (String, u16, String) {
         }
     }
 
-    (host, port, hotkey)
+    Ok((port, hotkey))
 }
 
 fn resolve_python_executable(root: &Path) -> PathBuf {
@@ -540,7 +547,6 @@ fn build_backend_env(runtime: &RuntimePaths, port: u16, token: &str) -> Vec<(Str
 fn spawn_backend_process(
     app: &AppHandle,
     runtime: &RuntimePaths,
-    host: &str,
     port: u16,
     token: &str,
 ) -> Result<BackendProcess, String> {
@@ -553,7 +559,7 @@ fn spawn_backend_process(
             "uvicorn".to_string(),
             "backend.main:app".to_string(),
             "--host".to_string(),
-            host.to_string(),
+            default_backend_host(),
             "--port".to_string(),
             port.to_string(),
         ];
@@ -564,6 +570,8 @@ fn spawn_backend_process(
 
     #[cfg(target_os = "windows")]
     {
+        let job = create_kill_on_close_job()
+            .ok_or_else(|| "无法创建后端进程组".to_string())?;
         let mut cmd_parts = vec![quote_win_arg(&exe_path.to_string_lossy())];
         for arg in &extra_args {
             cmd_parts.push(quote_win_arg(arg));
@@ -613,16 +621,7 @@ fn spawn_backend_process(
                 return Err(format!("启动监控后端进程失败: {}", std::io::Error::last_os_error()));
             }
 
-            let state = app.state::<AppState>();
-            let assigned = {
-                let guard = state.job_handle.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(ref job) = *guard {
-                    AssignProcessToJobObject(job.0, proc_info.hProcess) != 0
-                } else {
-                    false
-                }
-            };
-            if !assigned {
+            if AssignProcessToJobObject(job.0, proc_info.hProcess) == 0 {
                 TerminateProcess(proc_info.hProcess, 1);
                 CloseHandle(proc_info.hThread);
                 CloseHandle(proc_info.hProcess);
@@ -638,6 +637,7 @@ fn spawn_backend_process(
             CloseHandle(proc_info.hThread);
             Ok(BackendProcess {
                 handle: proc_info.hProcess,
+                _job: job,
             })
         }
     }
@@ -661,35 +661,37 @@ fn spawn_backend_process(
     }
 }
 
-fn resolve_socket_addr(host: &str, port: u16) -> Option<std::net::SocketAddr> {
-    (host, port).to_socket_addrs().ok()?.next()
+fn backend_addr(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-fn is_port_in_use(host: &str, port: u16) -> bool {
-    if let Some(addr) = resolve_socket_addr(host, port) {
-        return TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok();
-    }
-    false
+fn is_port_in_use(port: u16) -> bool {
+    TcpStream::connect_timeout(&backend_addr(port), Duration::from_millis(250)).is_ok()
+}
+
+enum LocalRequestAuth<'a> {
+    HealthCheck,
+    Token(&'a str),
 }
 
 fn http_request_local(
-    host: &str,
     port: u16,
     method: &str,
     path: &str,
-    token: &str,
+    auth: LocalRequestAuth<'_>,
     body: Option<&str>,
     timeout_ms: u64,
 ) -> Option<(u16, String)> {
-    let addr = resolve_socket_addr(host, port)?;
+    let addr = backend_addr(port);
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
 
     let payload = body.unwrap_or("");
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
-    if !token.is_empty() {
-        req.push_str(&format!("X-Local-Token: {token}\r\n"));
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    match auth {
+        LocalRequestAuth::HealthCheck => req.push_str("X-JKXT-Health-Check: 1\r\n"),
+        LocalRequestAuth::Token(token) => req.push_str(&format!("X-Local-Token: {token}\r\n")),
     }
     if !payload.is_empty() {
         req.push_str("Content-Type: application/json\r\n");
@@ -746,13 +748,11 @@ fn wait_for_backend_ready(app: &AppHandle, timeout: Duration) -> Result<(), Stri
             }
         }
 
-        let (host, port) = get_host_port(&state);
         if let Some((code, body)) = http_request_local(
-            &host,
-            port,
+            get_port(&state),
             "GET",
             "/health",
-            "",
+            LocalRequestAuth::HealthCheck,
             None,
             600,
         ) {
@@ -770,15 +770,13 @@ fn wait_for_backend_ready(app: &AppHandle, timeout: Duration) -> Result<(), Stri
 
 fn restore_hud_position(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let (host, port) = get_host_port(&state);
     let mut target_pos: Option<(i32, i32)> = None;
 
     if let Some((200, body)) = http_request_local(
-        &host,
-        port,
+        get_port(&state),
         "GET",
         "/api/v1/ui/state",
-        &state.token,
+        LocalRequestAuth::Token(&state.token),
         None,
         800,
     ) {
@@ -842,14 +840,12 @@ fn start_hud_position_saver(app: AppHandle) {
             };
 
             if let Some((x, y)) = ready_to_save.filter(|_| state.backend_ready.load(Ordering::SeqCst)) {
-                let (host, port) = get_host_port(&state);
                 let body = format!(r#"{{"hud_x":{x},"hud_y":{y}}}"#);
                 let _ = http_request_local(
-                    &host,
-                    port,
+                    get_port(&state),
                     "PUT",
                     "/api/v1/ui/state",
-                    &state.token,
+                    LocalRequestAuth::Token(&state.token),
                     Some(&body),
                     800,
                 );
@@ -871,9 +867,9 @@ fn start_backend_supervisor(app: AppHandle) {
                 break;
             }
             let runtime = get_runtime_paths(&state);
-            let (host, port) = get_host_port(&state);
+            let port = get_port(&state);
 
-            if is_port_in_use(&host, port) {
+            if is_port_in_use(port) {
                 let msg = format!("本地端口 {} 已被其他进程占用", port);
                 emit_backend_status(&app, "failed", retry_count, &msg);
                 let _ = app
@@ -888,7 +884,6 @@ fn start_backend_supervisor(app: AppHandle) {
             let spawn_res = spawn_backend_process(
                 &app,
                 &runtime,
-                &host,
                 port,
                 &state.token,
             );
@@ -1023,13 +1018,11 @@ fn shutdown_backend(app: &AppHandle) {
     state.shutting_down.store(true, Ordering::SeqCst);
 
     if state.backend_ready.swap(false, Ordering::SeqCst) {
-        let (host, port) = get_host_port(&state);
         let _ = http_request_local(
-            &host,
-            port,
+            get_port(&state),
             "POST",
             "/api/v1/system/shutdown",
-            &state.token,
+            LocalRequestAuth::Token(&state.token),
             Some("{}"),
             500,
         );
@@ -1051,13 +1044,6 @@ fn shutdown_backend(app: &AppHandle) {
                 child.kill_and_wait();
             }
         }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(mut job_guard) = state.job_handle.lock() {
-            job_guard.take();
-        };
     }
 }
 
@@ -1244,14 +1230,12 @@ fn toggle_tray_mute(app: AppHandle) {
         // CheckMenuItem 点击时 Tauri 会先切换视觉勾选状态，按当前勾选状态映射静音或取消静音
         let duration_sec = if currently_checked { 3600 } else { 0 };
         let body = format!(r#"{{"duration_sec":{duration_sec}}}"#);
-        let (host, port) = get_host_port(&state);
         let ok = state.backend_ready.load(Ordering::SeqCst) && matches!(
             http_request_local(
-                &host,
-                port,
+                get_port(&state),
                 "POST",
                 "/api/v1/system/mute",
-                &state.token,
+                LocalRequestAuth::Token(&state.token),
                 Some(&body),
                 1000,
             ),
@@ -1317,10 +1301,10 @@ fn get_backend_config(state: State<'_, AppState>) -> Result<BackendConfigPayload
     if !state.backend_ready.load(Ordering::SeqCst) {
         return Err("等待本机监控后端就绪".to_string());
     }
-    let (host, port) = get_host_port(&state);
+    let addr = backend_addr(get_port(&state));
     Ok(BackendConfigPayload {
-        base_url: format!("http://{host}:{port}"),
-        ws_url: format!("ws://{host}:{port}/ws"),
+        base_url: format!("http://{addr}"),
+        ws_url: format!("ws://{addr}/ws"),
         token: state.token.clone(),
     })
 }
@@ -1372,22 +1356,15 @@ pub fn run() {
     if initial_runtime.isolated_data && std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", initial_runtime.base_dir.join("data/webview2-desktop"));
     }
-    let (host, port, _hotkey) = load_runtime_settings(&initial_runtime);
     let token = Uuid::new_v4().to_string().replace('-', "");
-
-    #[cfg(target_os = "windows")]
-    let job_handle = create_kill_on_close_job();
 
     let app_state = AppState {
         backend_ready: AtomicBool::new(false),
         backend_instance: Uuid::new_v4().to_string(),
         runtime: Mutex::new(initial_runtime),
-        host: Mutex::new(host),
-        port: Mutex::new(port),
+        port: Mutex::new(18776),
         token,
         backend_child: Mutex::new(None),
-        #[cfg(target_os = "windows")]
-        job_handle: Mutex::new(job_handle),
         shutting_down: AtomicBool::new(false),
         hud_pos_restored: AtomicBool::new(false),
         pending_hud_pos: Mutex::new(None),
@@ -1447,7 +1424,14 @@ pub fn run() {
             let resolved_res_dir = app.path().resource_dir().ok();
             let runtime = detect_runtime_paths(resolved_res_dir);
             let is_installed = runtime.is_installed;
-            let (resolved_host, resolved_port, resolved_hotkey) = load_runtime_settings(&runtime);
+            let (resolved_port, resolved_hotkey) = match load_runtime_settings(&runtime) {
+                Ok(settings) => settings,
+                Err(message) => {
+                    show_config_error(message);
+                    app.handle().exit(1);
+                    return Ok(());
+                }
+            };
 
             if is_installed {
                 if let Some(ref ex_dir) = runtime.example_config_dir {
@@ -1469,9 +1453,6 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 if let Ok(mut guard) = state.runtime.lock() {
                     *guard = runtime;
-                };
-                if let Ok(mut guard) = state.host.lock() {
-                    *guard = resolved_host;
                 };
                 if let Ok(mut guard) = state.port.lock() {
                     *guard = resolved_port;

@@ -4,24 +4,12 @@ import math
 import re
 import time
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from backend.core.plugin_base import BaseMonitorPlugin
 from backend.core.schema import (
     AlertLevel, MetricItem, ModuleAction, ModuleCategory, ModuleDetail, ModuleSnapshot, ModuleStatus, ModuleSummary,
 )
-from backend.plugins.server_site_check import check_site
-
-
-def _display_url(url: str) -> str:
-    """Do not include authentication material, query strings or fragments in snapshots."""
-    try:
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            return ""
-        return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
-    except ValueError:
-        return ""
+from backend.plugins.server_site_check import check_site, display_site_url
 
 
 class HttpsProbePlugin(BaseMonitorPlugin):
@@ -67,7 +55,7 @@ class HttpsProbePlugin(BaseMonitorPlugin):
                 ],
                 chart_series_keys=["response_ms"], raw_error=check.failure,
                 site_check={
-                    "url": _display_url(self.url), "status": status, "result_key": "result",
+                    "url": display_site_url(self.url, https_only=True), "status": status, "result_key": "result",
                     "http_status_key": "http_status", "latency_key": "response_ms",
                 },
             ),

@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -32,7 +32,7 @@ from backend.plugins.server_node_secrets import (
     clean_secret,
     secret_key,
 )
-from backend.plugins.server_site_check import SiteCheckResult, check_site
+from backend.plugins.server_site_check import SiteCheckResult, check_site, display_site_url
 from backend.plugins.server_ssh_probe import SshProbeError, collect_ssh_resources
 
 _CRED_URL_RE = re.compile(r"(?i)\b((?:https?|socks5h?)://)([^:@/\s]+):([^@/\s]+)@")
@@ -41,17 +41,6 @@ _SITE_ID_RE = re.compile(r"[a-z0-9_-]+")
 _SITE_LABELS = {"main": "主站"}
 _LOGGER = logging.getLogger(__name__)
 _STORE_ERROR = "server_secret_store_unavailable"
-
-
-def _display_site_url(url: str) -> str:
-    """展示站点地址时剥离认证段、查询参数与片段，防止签名 URL 落入快照。"""
-    try:
-        parsed = urlsplit(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return ""
-        return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
-    except ValueError:
-        return ""
 
 
 def sanitize_text(text: str, secrets: list[str] | None = None) -> str:
@@ -439,7 +428,7 @@ class ServerNodePlugin(BaseMonitorPlugin):
             prefix = f"site_{site.site_id}"
             status = ModuleStatus.WARN if site.failure else ModuleStatus.OK
             metrics.extend([
-                MetricItem(key=f"{prefix}_url", label=f"{label}地址", value=sanitize_text(_display_site_url(site.url), secrets)),
+                MetricItem(key=f"{prefix}_url", label=f"{label}地址", value=sanitize_text(display_site_url(site.url), secrets)),
                 MetricItem(
                     key=f"{prefix}_result",
                     label=f"{label}访问状态",

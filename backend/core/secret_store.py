@@ -149,14 +149,23 @@ class InMemoryMasterKeyProvider(MasterKeyProvider):
             return self._key
 
 
-def _default_dpapi_key_path() -> Path:
+def _dpapi_key_paths(explicit: Path | None) -> tuple[Path, tuple[Path, ...]]:
+    root_value = os.environ.get("MONITOR_BASE_DIR", "").strip()
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    default_root = Path(local_app) / "jkxt-public" if local_app else Path.home() / ".jkxt-public"
+    root = Path(root_value) if root_value else default_root
+    current = root / "data" / "master.dpapi"
+    legacy = root / "master.dpapi"
     override = os.environ.get("MONITOR_DPAPI_PATH", "").strip()
-    if override:
-        return Path(override)
-    local_app = os.environ.get("LOCALAPPDATA")
-    if local_app:
-        return Path(local_app) / "jkxt-public" / "master.dpapi"
-    return Path.home() / ".jkxt-public" / "master.dpapi"
+    selected = explicit or (Path(override) if override else current)
+    if selected != current:
+        return selected, ()
+    # Older standalone runs used the global legacy location even under a different data root.
+    legacy_global = default_root / "master.dpapi"
+    if not explicit and not override and legacy_global != legacy:
+        return selected, (legacy, legacy_global)
+    # The desktop automatically sets the current path and can still read its old sibling.
+    return selected, (legacy,)
 
 
 class SystemMasterKeyProvider(MasterKeyProvider):
@@ -173,7 +182,7 @@ class SystemMasterKeyProvider(MasterKeyProvider):
         env_svc = os.environ.get("MONITOR_KEYRING_SERVICE", "").strip()
         self.service_name = service_name or env_svc or "jkxt-public"
         self.account_name = account_name
-        self.dpapi_path = dpapi_path or _default_dpapi_key_path()
+        self.dpapi_path, self._legacy_dpapi_paths = _dpapi_key_paths(dpapi_path)
         self._keyring_backend = keyring_backend
         self._enable_dpapi = (
             (platform.system().lower() == "windows") if enable_dpapi is None else enable_dpapi
@@ -209,11 +218,11 @@ class SystemMasterKeyProvider(MasterKeyProvider):
         except Exception:
             return False
 
-    def _read_dpapi_key(self) -> Optional[bytes]:
-        if not self._enable_dpapi or not self.dpapi_path.exists():
+    def _read_dpapi_key(self, path: Path) -> Optional[bytes]:
+        if not self._enable_dpapi:
             return None
         try:
-            protected = self.dpapi_path.read_bytes()
+            protected = path.read_bytes()
             plain = dpapi_unprotect(protected)
             return _validate_fernet_key(plain)
         except Exception:
@@ -236,26 +245,30 @@ class SystemMasterKeyProvider(MasterKeyProvider):
             if kr_key is not None:
                 candidates.append(("keyring", kr_key))
 
-            dpapi_key = self._read_dpapi_key()
-            if dpapi_key is not None and dpapi_key != kr_key:
-                candidates.append(("dpapi", dpapi_key))
+            current = self._read_dpapi_key(self.dpapi_path)
+            if current is not None and current != kr_key:
+                candidates.append(("dpapi", current))
+
+            for path in self._legacy_dpapi_paths:
+                old_key = self._read_dpapi_key(path)
+                if old_key is not None and all(old_key != key for _, key in candidates):
+                    candidates.append(("dpapi_legacy", old_key))
             return candidates
 
     def sync_verified_key(self, key_bytes: bytes, matched_source: str) -> None:
         with self._lock:
-            if matched_source == "keyring":
-                if self._enable_dpapi:
-                    existing_dpapi = self._read_dpapi_key()
-                    if existing_dpapi != key_bytes:
-                        self._write_dpapi_key(key_bytes)
-            elif matched_source == "dpapi":
+            if matched_source in {"keyring", "dpapi_legacy"} and self._enable_dpapi:
+                existing_dpapi = self._read_dpapi_key(self.dpapi_path)
+                if existing_dpapi != key_bytes:
+                    self._write_dpapi_key(key_bytes)
+            if matched_source in {"dpapi", "dpapi_legacy"}:
                 kr_key, kr_err = self._read_keyring_key()
                 if kr_err is None and kr_key != key_bytes:
                     self._write_keyring_key(key_bytes)
 
     def create_key(self) -> bytes:
         with self._lock:
-            existing = self._read_keyring_key()[0] or self._read_dpapi_key()
+            existing = self._read_keyring_key()[0] or self._read_dpapi_key(self.dpapi_path)
             if existing is not None:
                 return existing
             new_key = Fernet.generate_key()
@@ -347,11 +360,7 @@ class SecretStore:
         """将同一模块的相关凭据作为一次原子更新写入。"""
         with self._lock:
             data, existing_key = self._load_all_locked()
-            if existing_key is None:
-                candidates = self.key_provider.iter_candidate_keys()
-                master_key = candidates[0][1] if candidates else self.key_provider.create_key()
-            else:
-                master_key = existing_key
+            master_key = self.key_provider.create_key() if existing_key is None else existing_key
             data.setdefault(module_id, {}).update(values)
             self._save_all_locked(data, master_key)
 

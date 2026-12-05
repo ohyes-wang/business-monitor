@@ -9,6 +9,7 @@ import secrets
 import signal
 import time
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.parse import unquote, urlsplit
@@ -33,6 +34,18 @@ from backend.features.integrations import create_integration_router
 from backend.features.setup import create_setup_router, external_plugin_dir
 from backend.features.demo_history import add_demo_history, has_demo_history
 from backend.features.pricing.routes import PriceService, create_price_router
+
+
+def _is_native_health_check(request: Request) -> bool:
+    if request.headers.get("x-jkxt-health-check") != "1":
+        return False
+    if any(name == "origin" or name.startswith("sec-fetch-") for name in request.headers):
+        return False
+    try:
+        hostname = urlsplit("//" + request.headers.get("host", "")).hostname
+        return hostname == "localhost" or (hostname is not None and ip_address(hostname).is_loopback)
+    except ValueError:
+        return False
 
 
 class UiStatePayload(BaseModel):
@@ -164,7 +177,6 @@ def create_app(
 
         cleanup_task = asyncio.create_task(_cleanup_loop(), name="storage-cleanup")
 
-        fastapi_app.state.config = app_config
         fastapi_app.state.local_token = token
         fastapi_app.state.storage = storage
         fastapi_app.state.ws_hub = ws_hub
@@ -203,6 +215,7 @@ def create_app(
             outgoing_logger.removeFilter(outgoing_filter)
 
     app = FastAPI(title="Modular Business Monitor Backend", version="0.1.1", lifespan=lifespan)
+    app.state.config = app_config
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -247,9 +260,12 @@ def create_app(
         app.include_router(integration_router)
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
+    async def health(request: Request) -> JSONResponse:
+        payload = {"status": "ok"}
         instance = os.environ.get("JKXT_BACKEND_INSTANCE")
-        return {"status": "ok", "instance": instance} if instance else {"status": "ok"}
+        if instance and _is_native_health_check(request):
+            payload["instance"] = instance
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/snapshot", dependencies=[Depends(verify_local_token)])
     async def get_snapshot(view: str = Query(default="detail", pattern="^(summary|detail)$")) -> dict[str, Any]:

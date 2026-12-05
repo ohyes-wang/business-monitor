@@ -11,11 +11,15 @@ import pytest
 
 from backend.core.alert_router import AlertRouter
 from backend.core.plugin_base import BaseMonitorPlugin
-from backend.core.scheduler import MonitorScheduler
-from backend.core.schema import MetricItem, ModuleDetail, ModuleSnapshot, ModuleSummary
+from backend.core.scheduler import MonitorScheduler, StoredModuleSnapshot
+from backend.core.schema import (
+    AlertLevel, CollectionDiagnostics, IncidentObservation, MetricItem, ModuleCategory,
+    ModuleDetail, ModuleSnapshot, ModuleSummary,
+)
 from backend.core.secret_store import InMemoryMasterKeyProvider, SecretStore
 from backend.core.storage import AsyncStorage
 from backend.core.ws_hub import WebSocketHub
+from backend.plugins.website_monitor import WebsiteMonitorPlugin
 
 
 MODULE_ID = "restart_fixture"
@@ -68,7 +72,7 @@ class RecordingHub(WebSocketHub):
 
 
 @asynccontextmanager
-async def runtime(db: Path, plugin: RestartPlugin) -> AsyncIterator[tuple[MonitorScheduler, AsyncStorage, RecordingHub]]:
+async def runtime(db: Path, plugin: BaseMonitorPlugin) -> AsyncIterator[tuple[MonitorScheduler, AsyncStorage, RecordingHub]]:
     storage = AsyncStorage(db)
     await storage.init()
     hub = RecordingHub()
@@ -194,6 +198,53 @@ async def test_persisted_snapshot_excludes_credentials(tmp_path: Path) -> None:
         assert restored.status == "warn"
         assert SECRET not in restored.model_dump_json()
         assert hub.completed.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fingerprint", "legacy", "raw", "safe"), [
+    ("keyword_missing", "响应体缺失关键词「fixture-private」（防假活校验失败）",
+     "Keyword 'fixture-private' not found in response body", "响应体缺少配置的关键词"),
+    ("http_error", "HTTP 连接异常: ConnectError；SSL 证书校验失败（fixture-private:8443）",
+     "ConnectError | SSLCertVerificationError: fixture-private", "SSL 证书校验失败"),
+    ("status_mismatch", "HTTP 状态码异常: 502",
+     "Expected status in [200], got 502 | SSL handshake timeout after 5s for fixture-private:8443",
+     "HTTP 状态码异常: 502"),
+])
+async def test_website_upgrade_hides_old_alerts_and_preserves_history(tmp_path, fingerprint, legacy, raw, safe):
+    db = tmp_path / "website.db"
+    now = int(time.time())
+    snapshot = ModuleSnapshot(
+        module_id=MODULE_ID, name="网站", category="website", status="error", updated_at=now,
+        poll_interval_sec=60,
+        summary=ModuleSummary(badge_label="HTTP", badge_value="502", alert_level="error",
+                              alert_msg=legacy, alert_fingerprint=fingerprint),
+        detail=ModuleDetail(metrics=[], raw_error=raw),
+    )
+    cached = StoredModuleSnapshot(
+        plugin_type="website", snapshot=snapshot, next_poll_at=now + 60,
+        collection=CollectionDiagnostics(result="collection_failed", reason=legacy),
+    )
+    storage = AsyncStorage(db)
+    await storage.init()
+    try:
+        await storage.set_kv(SNAPSHOT_KEY, cached.model_dump_json())
+        alert = await storage.insert_alert(MODULE_ID, ModuleCategory.WEBSITE, AlertLevel.ERROR, fingerprint, legacy, now)
+        incident, = await storage.sync_incidents(MODULE_ID, ModuleCategory.WEBSITE, [
+            IncidentObservation(fingerprint=fingerprint, level=AlertLevel.ERROR, message=legacy),
+        ], now)
+    finally:
+        await storage.close()
+
+    plugin = WebsiteMonitorPlugin(MODULE_ID, "网站", {"category": "website", "poll_interval_sec": 60}, None)
+    async with runtime(db, plugin) as (scheduler, storage, hub):
+        restored, = scheduler.get_snapshots()
+        assert hub.completed.empty() and restored.detail.collection.restored
+        assert restored.summary.alert_msg == restored.detail.collection.reason == safe
+        assert restored.detail.raw_error is None and "fixture-private" not in restored.model_dump_json()
+        old_alert, = await storage.list_alerts()
+        old_incident, = await storage.list_incidents()
+        assert (old_alert.id, old_alert.created_at, old_alert.message) == (alert.id, now, safe)
+        assert (old_incident.id, old_incident.occurrences, old_incident.message) == (incident.id, 1, safe)
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import ssl
 import threading
 import time
@@ -85,6 +84,16 @@ def _make_website_plugin(url: str, **params: Any) -> WebsiteMonitorPlugin:
     return WebsiteMonitorPlugin("site_test", "测试站点", cfg, secret_store=None)
 
 
+def _mock_http(monkeypatch, handler):
+    native_client = httpx.AsyncClient
+
+    def mock_client(*args, **kwargs):
+        assert kwargs["trust_env"] is False
+        return native_client(*args, **kwargs, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(httpx, "AsyncClient", mock_client)
+
+
 @pytest.mark.asyncio
 async def test_website_200_keyword_match_and_missing(local_http_server: str) -> None:
     p_ok = _make_website_plugin(f"{local_http_server}/ok", expected_status=[200], keyword="监控正常")
@@ -97,6 +106,7 @@ async def test_website_200_keyword_match_and_missing(local_http_server: str) -> 
     snap_fake = await p_fake.poll()
     assert snap_fake["status"] == "error"
     assert snap_fake["summary"]["alert_fingerprint"] == "keyword_missing"
+    assert "监控正常" not in str(snap_fake)
 
 
 @pytest.mark.asyncio
@@ -131,26 +141,7 @@ async def test_website_502_and_timeout_and_redirects(local_http_server: str) -> 
 
 @pytest.mark.asyncio
 async def test_ssl_expiry_boundaries_and_sni_nonstandard_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    import httpx
-
-    class _FakeResp:
-        status_code = 200
-        text = "ok"
-
-    class _FakeClient:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        async def __aenter__(self) -> "_FakeClient":
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            return None
-
-        async def get(self, url: str, headers: Any = None) -> _FakeResp:
-            return _FakeResp()
-
-    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    _mock_http(monkeypatch, lambda _: httpx.Response(200, text="ok"))
 
     def _cert_with_days(days: float) -> Dict[str, Any]:
         ts = time.time() + days * 86400.0
@@ -205,46 +196,67 @@ async def test_ssl_expiry_boundaries_and_sni_nonstandard_port(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-async def test_ssl_failure_isolated_from_main_http_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    import httpx
+@pytest.mark.parametrize(("failure", "status", "fingerprint"), [
+    (TimeoutError, "warn", "ssl_check_failed"),
+    (ssl.SSLCertVerificationError, "error", "ssl_error"),
+    (ssl.SSLError, "error", "ssl_error"),
+    (OSError, "warn", "ssl_check_failed"),
+])
+async def test_ssl_failure_isolated_from_main_http_probe(monkeypatch, failure, status, fingerprint):
+    _mock_http(monkeypatch, lambda _: httpx.Response(200, text="ok"))
+    plugin = _make_website_plugin("https://private-host.example.test:18443/health")
 
-    class _FakeResp:
-        status_code = 200
-        text = "ok"
+    async def fail(host, port, timeout):
+        raise failure(f"{host}:{port} fixture-certificate-detail")
 
-    class _FakeClient:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
+    monkeypatch.setattr(plugin, "_fetch_ssl_cert", fail)
+    snap = await plugin.poll()
+    assert snap["status"] == status
+    assert snap["summary"]["badge_value"] == "200"
+    assert snap["summary"]["alert_fingerprint"] == fingerprint
+    assert snap["detail"]["raw_error"] == failure.__name__
+    for marker in ("private-host", "18443", "fixture-certificate-detail"):
+        assert marker not in str(snap)
 
-        async def __aenter__(self) -> "_FakeClient":
-            return self
 
-        async def __aexit__(self, *args: Any) -> None:
-            return None
+@pytest.mark.asyncio
+@pytest.mark.parametrize("foreign_origin", [
+    "https://other.example.test", "https://site.example.test:8443", "http://site.example.test",
+])
+async def test_custom_headers_stop_at_first_origin_change(monkeypatch, foreign_origin):
+    start = "https://site.example.test"
+    hops = {
+        "/start": "https://SITE.example.test:443/within",
+        "/within": foreign_origin + "/away",
+        "/away": "/again",
+        "/again": start + "/return",
+    }
+    requests = []
 
-        async def get(self, url: str, headers: Any = None) -> _FakeResp:
-            return _FakeResp()
+    def record(request):
+        requests.append(request)
+        target = hops.get(request.url.path)
+        return httpx.Response(302, headers={"Location": target}) if target else httpx.Response(200)
 
-    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
-    p = _make_website_plugin("https://example.com/health", check_ssl=True)
-
-    async def _ssl_timeout(host: str, port: int, timeout: float) -> Dict[str, Any]:
-        raise asyncio.TimeoutError()
-
-    p._fetch_ssl_cert = _ssl_timeout  # type: ignore[method-assign]
-    snap_to = await p.poll()
-    assert snap_to["status"] == "warn"
-    assert snap_to["summary"]["badge_value"] == "200"
-    assert snap_to["summary"]["alert_fingerprint"] == "ssl_check_failed"
-
-    async def _ssl_verify_fail(host: str, port: int, timeout: float) -> Dict[str, Any]:
-        raise ssl.SSLCertVerificationError("certificate has expired")
-
-    p._fetch_ssl_cert = _ssl_verify_fail  # type: ignore[method-assign]
-    snap_vf = await p.poll()
-    assert snap_vf["status"] == "error"
-    assert snap_vf["summary"]["badge_value"] == "200"
-    assert snap_vf["summary"]["alert_fingerprint"] == "ssl_error"
+    _mock_http(monkeypatch, record)
+    headers = {
+        "X-Team": "fixture-team", "User-Agent": "fixture-agent", "Host": "virtual.example.test",
+        "aUtHoRiZaTiOn": "fixture-credential", "COOKIE": "fixture-cookie",
+        "X-Api-KEY": "fixture-key", "X-Private-Token": "fixture-token",
+    }
+    snapshot = await _make_website_plugin(start + "/start", headers=headers, check_ssl=False).poll()
+    assert snapshot["status"] == "ok"
+    assert [r.url.path for r in requests] == ["/start", "/within", "/away", "/again", "/return"]
+    for request in requests:
+        assert not {"authorization", "cookie", "x-api-key", "x-private-token"} & set(request.headers)
+    for request in requests[:2]:
+        assert request.headers["x-team"] == "fixture-team"
+        assert request.headers["user-agent"] == "fixture-agent"
+        assert request.headers["host"] == "virtual.example.test"
+    for request in requests[2:]:
+        assert "x-team" not in request.headers
+        assert request.headers["user-agent"] != "fixture-agent"
+        assert request.headers["host"] == request.url.netloc.decode("ascii")
 
 
 @pytest.mark.asyncio
@@ -260,17 +272,11 @@ async def test_http_error_details_never_repeat_authenticated_request_data(monkey
 
     def fail(request: httpx.Request) -> httpx.Response:
         assert url_secret in str(request.url)
-        assert request.headers["Authorization"] == header_secret
-        raise failure(f"request to {request.url} with {request.headers['Authorization']}", request=request)
+        assert request.headers["X-Fixture"] == header_secret
+        raise failure(f"request to {request.url} with {request.headers['X-Fixture']}", request=request)
 
-    native_client = httpx.AsyncClient
-
-    def mock_client(*args, **kwargs):
-        assert kwargs.get("trust_env") is False
-        return native_client(*args, **kwargs, transport=httpx.MockTransport(fail))
-
-    monkeypatch.setattr(httpx, "AsyncClient", mock_client)
-    plugin = _make_website_plugin(url, headers={"Authorization": header_secret}, check_ssl=False)
+    _mock_http(monkeypatch, fail)
+    plugin = _make_website_plugin(url, headers={"X-Fixture": header_secret}, check_ssl=False)
     snapshot = await plugin.poll()
     assert snapshot["summary"]["alert_fingerprint"] == fingerprint
     assert snapshot["detail"]["raw_error"] == failure.__name__

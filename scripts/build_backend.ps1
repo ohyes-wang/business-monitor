@@ -52,7 +52,12 @@ try {
         --hidden-import "socksio" `
         --hidden-import "aiosqlite" `
         --hidden-import "backend.plugin_api" `
-        --collect-submodules "backend.plugins" `
+        --hidden-import "backend.plugins.agency_demo" `
+        --hidden-import "backend.plugins.demo_business" `
+        --hidden-import "backend.plugins.https_probe" `
+        --hidden-import "backend.plugins.mock_plugin" `
+        --hidden-import "backend.plugins.server_node" `
+        --hidden-import "backend.plugins.website_monitor" `
         "backend\sidecar_entry.py"
 
     if ($LASTEXITCODE -ne 0) {

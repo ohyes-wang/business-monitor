@@ -225,3 +225,35 @@ def test_real_windows_credential_manager_and_dpapi_isolated(tmp_path: Path) -> N
         assert (
             kr.get_password(isolated_service, "fernet_master_key") is None
         ), "Windows 凭据测试条目清理后仍残留"
+
+def test_verified_legacy_dpapi_key_is_copied_to_the_shared_data_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.delenv("MONITOR_BASE_DIR", raising=False)
+    monkeypatch.delenv("MONITOR_DPAPI_PATH", raising=False)
+    root = tmp_path / "jkxt-public"
+    legacy = root / "master.dpapi"
+    active = root / "data" / "master.dpapi"
+    vault = root / "data" / "secrets.enc"
+    monkeypatch.setattr("backend.core.secret_store.dpapi_protect", lambda key: b"protected-fixture:" + key)
+    monkeypatch.setattr(
+        "backend.core.secret_store.dpapi_unprotect", lambda key: key.removeprefix(b"protected-fixture:"),
+    )
+    fake_kr = _FakeKeyringBackend()
+    fake_kr.fail_get = True
+    old_provider = SystemMasterKeyProvider(dpapi_path=legacy, keyring_backend=fake_kr, enable_dpapi=True)
+    SecretStore(vault, old_provider).set_secret("fixture", "cookie", "credential-fixture")
+    previous_ciphertext = vault.read_bytes()
+
+    standalone = SystemMasterKeyProvider(keyring_backend=fake_kr, enable_dpapi=True)
+    assert standalone.dpapi_path == active
+
+    monkeypatch.setenv("MONITOR_BASE_DIR", str(root))
+    monkeypatch.setenv("MONITOR_DPAPI_PATH", str(active))
+    desktop = SystemMasterKeyProvider(keyring_backend=fake_kr, enable_dpapi=True)
+    assert SecretStore(vault, desktop).get_secret("fixture", "cookie") == "credential-fixture"
+    assert active.read_bytes() == legacy.read_bytes()
+    assert vault.read_bytes() == previous_ciphertext
+
+    monkeypatch.setenv("MONITOR_DPAPI_PATH", str(tmp_path / "other" / "master.dpapi"))
+    isolated = SystemMasterKeyProvider(keyring_backend=fake_kr, enable_dpapi=True)
+    assert isolated.iter_candidate_keys() == []

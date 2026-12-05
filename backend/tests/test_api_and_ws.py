@@ -180,3 +180,20 @@ def test_cors_allows_tauri_and_blocks_external_origins(tmp_path: Path) -> None:
         assert blocked.status_code == 200
         assert "access-control-allow-origin" not in blocked.headers
 
+def test_health_instance_is_only_in_native_loopback_check(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("JKXT_BACKEND_INSTANCE", "native-proof-fixture")
+    headers = {"X-JKXT-Health-Check": "1"}
+    with TestClient(_make_test_app(tmp_path), base_url="http://127.0.0.1:18776") as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        for host in ("127.0.0.1:18776", "localhost:12345", "[::1]:18776"):
+            checked = client.get("/health", headers={**headers, "Host": host})
+            assert checked.json() == {"status": "ok", "instance": "native-proof-fixture"}
+            assert checked.headers["cache-control"] == "no-store"
+        for extra in (
+            {"Origin": "http://tauri.localhost"},
+            {"Origin": "https://example.invalid"},
+            {"Sec-Fetch-Site": "same-origin"},
+            {"Sec-Fetch-Mode": "no-cors"},
+            {"Host": "rebound.example.invalid"},
+        ):
+            assert client.get("/health", headers={**headers, **extra}).json() == {"status": "ok"}

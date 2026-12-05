@@ -258,4 +258,3 @@ async def test_webhook_notifier_disables_env_proxy(monkeypatch: pytest.MonkeyPat
     sent = await notifier.send_alert(event, "测试网站")
     assert sent == 1
     assert seen_trust_env == [False]
-

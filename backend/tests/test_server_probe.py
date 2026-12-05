@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 import time
 import tracemalloc
@@ -8,6 +9,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+
+from agent_probe import server_probe
 
 from agent_probe.server_probe import (
     check_services_in_proc,
@@ -32,12 +35,13 @@ def _sample_metrics() -> dict:
 
 
 @pytest.mark.asyncio
-async def test_probe_auth_401_403_and_cached_nonblocking() -> None:
+async def test_probe_auth_401_403_and_cached_nonblocking(capsys) -> None:
     server, collector = create_probe_server(
         host="127.0.0.1",
         port=0,
         token="probe-secret-token-123",
         interval_sec=2.0,
+        verbose=True,
         sample_fn=_sample_metrics,
     )
     port = server.server_address[1]
@@ -49,7 +53,7 @@ async def test_probe_auth_401_403_and_cached_nonblocking() -> None:
             r_health = await client.get(f"{base_url}/healthz")
             assert r_health.status_code == 200
 
-            r_401 = await client.get(f"{base_url}/metrics")
+            r_401 = await client.get(f"{base_url}/metrics?token=not-for-probe-logs")
             assert r_401.status_code == 401
 
             r_403 = await client.get(
@@ -73,6 +77,7 @@ async def test_probe_auth_401_403_and_cached_nonblocking() -> None:
         server.shutdown()
         server.server_close()
         collector.stop()
+    assert "not-for-probe-logs" not in capsys.readouterr().err
 
 
 def test_probe_linux_proc_helpers(tmp_path: Path) -> None:
@@ -148,3 +153,45 @@ async def test_probe_stress_concurrency_and_resource_footprint() -> None:
         server.shutdown()
         server.server_close()
         collector.stop()
+
+def test_probe_cli_requires_a_token_before_binding(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["server_probe.py"])
+    monkeypatch.delenv("PROBE_TOKEN", raising=False)
+    monkeypatch.setattr(server_probe, "create_probe_server", lambda **_: pytest.fail("missing token must not open a socket"))
+    with pytest.raises(SystemExit) as exc:
+        server_probe.main()
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "PROBE_TOKEN" in output.err
+
+
+def test_probe_cli_defaults_to_loopback_and_does_not_print_token(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["server_probe.py"])
+    monkeypatch.setenv("PROBE_HOST", "")
+    monkeypatch.setenv("PROBE_TOKEN", "configured-token-fixture")
+    calls = []
+
+    class FakeProbe:
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+        def server_close(self):
+            pass
+
+        def stop(self):
+            pass
+
+    def create(**arguments):
+        calls.append(arguments)
+        return FakeProbe(), FakeProbe()
+
+    monkeypatch.setattr(server_probe, "create_probe_server", create)
+    server_probe.main()
+    assert calls[0]["host"] == "127.0.0.1"
+    assert calls[0]["token"] == "configured-token-fixture"
+    output = capsys.readouterr()
+    assert "configured-token-fixture" not in output.out + output.err
