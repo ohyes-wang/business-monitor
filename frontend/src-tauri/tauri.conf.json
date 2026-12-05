@@ -1,0 +1,76 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "业务监控台",
+  "version": "0.1.1",
+  "identifier": "io.github.ohyes-wang.jkxt-public",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "hud",
+        "title": "业务监控台 · 悬浮窗",
+        "width": 360,
+        "height": 46,
+        "x": 40,
+        "y": 40,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "focusable": false,
+        "visible": true
+      },
+      {
+        "label": "dashboard",
+        "title": "业务监控台 · 大屏",
+        "width": 1280,
+        "height": 820,
+        "center": true,
+        "maximized": true,
+        "decorations": true,
+        "skipTaskbar": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "externalBin": [
+      "binaries/monitor-backend"
+    ],
+    "resources": {
+      "../../config/app.example.yaml": "config/app.example.yaml",
+      "../../config/modules.example.yaml": "config/modules.example.yaml",
+      "../../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt",
+      "../../LICENSE": "LICENSE",
+      "icons/icon.ico": "business-monitor-desktop.ico"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "installer-hooks.nsh"
+      }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "publisher": "ohyes-wang",
+    "licenseFile": "../../LICENSE",
+    "shortDescription": "Windows 桌面业务监控"
+  }
+}

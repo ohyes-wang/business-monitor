@@ -1,0 +1,21 @@
+server:
+  host: "127.0.0.1"
+  port: 18776
+ui:
+  dashboard_hotkey: "Ctrl+Alt+M"
+storage:
+  sqlite_path: "data/monitor.db"
+  retention_days: 30
+alerting:
+  cooldown_sec: 900
+  desktop_notify: true
+  webhooks:
+    - name: demo_webhook
+      enabled: false
+      url: ""
+      template: generic
+      timeout_sec: 5
+  daily_report:
+    enabled: false
+    send_time: "22:00"
+    comparison_tolerance_minutes: 10

@@ -1,0 +1,94 @@
+modules:
+  - module_id: mock_server_01
+    type: mock
+    category: server
+    name: 演示数据 · 服务器
+    poll_interval_sec: 10
+    export_metric_keys: [cpu, memory]
+    params: {demo_for: server_node, demo_history: true}
+  - module_id: mock_http_resource_01
+    type: mock
+    category: server
+    name: 演示数据 · HTTP 资源采集
+    poll_interval_sec: 10
+    params: {demo_for: server_http, demo_history: true}
+  - module_id: mock_website_01
+    type: mock
+    category: website
+    name: 演示数据 · 网站
+    parent_server_id: mock_server_01
+    poll_interval_sec: 10
+    params: {demo_for: website, demo_history: true}
+  - module_id: mock_agency_01
+    type: demo_pricing
+    category: agency
+    name: 演示数据 · 代理平台
+    poll_interval_sec: 10
+    export_metric_keys: [balance, orders_today]
+    params:
+      demo_history: true
+      balance: 120.00
+      orders_today: 8
+      pending_tickets: 0
+  - module_id: demo_finance_01
+    type: demo_finance
+    category: custom
+    name: 演示数据 · 经营平台
+    poll_interval_sec: 10
+    params: {demo_history: true}
+  - module_id: mock_https_01
+    type: mock
+    category: website
+    name: 演示数据 · HTTPS 探测
+    parent_server_id: mock_server_01
+    poll_interval_sec: 10
+    params: {demo_for: https_probe, demo_history: true}
+  - module_id: mock_business_01
+    type: mock
+    category: agency
+    name: 演示数据 · 经营接口
+    poll_interval_sec: 10
+    params:
+      demo_for: agency_demo
+      demo_history: true
+      balance: 82.00
+      orders_today: 5
+      pending_tickets: 0
+  - module_id: mock_custom_01
+    type: mock
+    category: custom
+    name: 演示数据 · 自定义监控
+    poll_interval_sec: 10
+    params: {demo_for: custom, demo_history: true}
+  - module_id: my_website
+    type: website
+    category: website
+    name: 我的网站
+    enabled: false
+    poll_interval_sec: 60
+    timeout_sec: 15
+    params:
+      url: https://example.invalid/
+      expected_status: [200]
+  - module_id: my_server
+    type: server_node
+    category: server
+    name: 我的服务器
+    enabled: false
+    poll_interval_sec: 60
+    timeout_sec: 15
+    params:
+      probe:
+        source: ssh
+        ssh_alias: my-server
+        timeout_sec: 8
+  - module_id: my_https
+    type: https_probe
+    category: website
+    name: 我的 HTTPS 探测
+    enabled: false
+    parent_server_id: my_server
+    poll_interval_sec: 60
+    timeout_sec: 10
+    params:
+      url: https://example.invalid/
