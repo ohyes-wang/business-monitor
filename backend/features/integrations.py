@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import hmac
-from ipaddress import IPv6Address, ip_address
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
+from backend.core.config import is_loopback_ip
 from backend.core.plugin_base import PLUGIN_API_VERSION
 from backend.core.schema import ModuleCategory, ModuleStatus
 
@@ -56,16 +56,6 @@ class IntegrationHistory(BaseModel):
     sample_count: int | None = None
 
 
-def _is_loopback(host: str) -> bool:
-    try:
-        address = ip_address(host)
-    except ValueError:
-        return False
-    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
-    return address.is_loopback
-
-
 def _exported_metrics(modules: list[dict[str, Any]]) -> dict[str, frozenset[str]]:
     available: dict[str, frozenset[str]] = {}
     seen: set[str] = set()
@@ -92,7 +82,7 @@ def create_integration_router(
     token_bytes = token.encode()
     if not token or hmac.compare_digest(token_bytes, local_token.encode()):
         return None
-    if host != "localhost" and not _is_loopback(host):
+    if host != "localhost" and not is_loopback_ip(host):
         return None
 
     allowed_metrics = _exported_metrics(modules)
@@ -102,7 +92,7 @@ def create_integration_router(
         request: Request, response: Response,
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> None:
-        if request.client is None or not _is_loopback(request.client.host):
+        if request.client is None or not is_loopback_ip(request.client.host):
             raise HTTPException(status_code=403, detail="Loopback client required")
         if credentials is None or not hmac.compare_digest(credentials.credentials.encode(), token_bytes):
             raise HTTPException(

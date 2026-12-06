@@ -16,7 +16,7 @@ from backend.core.alert_router import AlertRouter
 from backend.core.business_metrics import AgencyBusinessMetrics, VALID_STATUSES, business_warnings, read_agency_business_metrics
 from backend.core.incidents import observe_incidents, unverified_warnings
 from backend.core.plugin_base import ActionPreparationError, BaseMonitorPlugin
-from backend.core.redaction import sanitize_agency_text
+from backend.core.redaction import redact_legacy_website_alert, sanitize_agency_text
 from backend.core.schema import (
     ActionInputType,
     AgencyBreakdownItem,
@@ -38,6 +38,7 @@ from backend.core.schema import (
 from backend.core.storage import AsyncStorage
 from backend.core.site_coverage import server_site_coverage
 from backend.core.ws_hub import WebSocketHub
+from backend.plugins.server_site_check import display_site_url
 
 if TYPE_CHECKING:
     from backend.core.plugin_loader import PluginLoadFailure
@@ -255,6 +256,21 @@ class MonitorScheduler:
                 or snapshot.category != (plugin.config.get("category") or snapshot.category)
                 or not 0 < snapshot.updated_at <= now + 60):
             return False
+
+        if plugin.plugin_type == "website":
+            snapshot.summary.alert_msg = redact_legacy_website_alert(snapshot.summary.alert_msg)
+            stored.collection.reason = redact_legacy_website_alert(stored.collection.reason)
+            # Old website diagnostics included raw exceptions, TLS targets and keyword values.
+            raw = snapshot.detail.raw_error or ""
+            if ": " in raw or "Keyword " in raw or "SSL handshake timeout after " in raw:
+                snapshot.detail.raw_error = None
+
+        if plugin.plugin_type == "server_node":
+            # Older caches can contain signed URLs and unredacted network errors.
+            snapshot.detail.raw_error = None
+            for metric in snapshot.detail.metrics:
+                if metric.key.startswith("site_") and metric.key.endswith("_url"):
+                    metric.value = display_site_url(metric.value)
 
         if hasattr(plugin, "site_checks"):
             # Site checks moved to independent modules must not reappear in a restored server snapshot.

@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import httpx
 
 from backend.core.plugin_base import BaseMonitorPlugin
+from backend.core.redaction import public_yaml_headers
 from backend.core.schema import (
     ActionInputType,
     AlertLevel,
@@ -55,9 +56,22 @@ class WebsiteMonitorPlugin(BaseMonitorPlugin):
         self.ssl_warn_days: int = int(params.get("ssl_warn_days", 14))
         self.ssl_error_days: int = int(params.get("ssl_error_days", 3))
         self.ssl_timeout_sec: float = float(params.get("ssl_timeout_sec", 5.0))
-        self.headers: dict[str, str] = {
-            str(k): str(v) for k, v in (params.get("headers") or {}).items()
-        }
+        self.headers = public_yaml_headers(params.get("headers") or {})
+
+    async def _get_site(self, client: httpx.AsyncClient) -> httpx.Response:
+        response = await client.get(self.url, headers=self.headers)
+        redirects = 0
+        while self.follow_redirects and (target := response.next_request) is not None:
+            if redirects >= self.max_redirects:
+                raise httpx.TooManyRedirects("Redirect limit reached", request=target)
+            origin = response.request.url
+            destination = target.url
+            if (origin.scheme, origin.host, origin.port) != (destination.scheme, destination.host, destination.port):
+                # 跨源时从客户端默认值新建请求，自定义头不会随之后的跳转恢复。
+                target = client.build_request("GET", destination)
+            response = await client.send(target)
+            redirects += 1
+        return response
 
     async def poll(self) -> Dict[str, Any]:
         now = int(time.time())
@@ -82,19 +96,15 @@ class WebsiteMonitorPlugin(BaseMonitorPlugin):
         http_alert_msg: Optional[str] = None
         http_raw_error: Optional[str] = None
 
-        req_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            **self.headers,
-        }
-
         start_ts = time.perf_counter()
         try:
             async with httpx.AsyncClient(
-                follow_redirects=self.follow_redirects,
-                max_redirects=self.max_redirects,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
+                follow_redirects=False,
                 timeout=self.timeout_sec,
+                trust_env=False,
             ) as client:
-                resp = await client.get(self.url, headers=req_headers)
+                resp = await self._get_site(client)
                 latency_ms = round((time.perf_counter() - start_ts) * 1000.0, 1)
                 http_status_code = resp.status_code
 
@@ -106,8 +116,8 @@ class WebsiteMonitorPlugin(BaseMonitorPlugin):
                 elif self.keyword and self.keyword not in resp.text:
                     http_status = ModuleStatus.ERROR
                     http_fingerprint = "keyword_missing"
-                    http_alert_msg = f"响应体缺失关键词「{self.keyword}」（防假活校验失败）"
-                    http_raw_error = f"Keyword {self.keyword!r} not found in response body"
+                    http_alert_msg = "响应体缺少配置的关键词"
+                    http_raw_error = "KeywordMissing"
 
         except httpx.TimeoutException as exc:
             latency_ms = round((time.perf_counter() - start_ts) * 1000.0, 1)
@@ -266,37 +276,37 @@ class WebsiteMonitorPlugin(BaseMonitorPlugin):
         """独立抓取并解析 SSL 证书（兼容 SNI 与非标准 HTTPS 端口），异常独立捕获。"""
         try:
             cert = await self._fetch_ssl_cert(hostname, port, self.ssl_timeout_sec)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
             return SslCheckResult(
                 status=ModuleStatus.WARN,
                 days_left=None,
                 fingerprint="ssl_check_failed",
-                message=f"SSL 证书检查超时（{hostname}:{port}）",
-                raw_error=f"SSL handshake timeout after {self.ssl_timeout_sec}s for {hostname}:{port}",
+                message="SSL 证书检查超时",
+                raw_error=type(exc).__name__,
             )
         except ssl.SSLCertVerificationError as exc:
             return SslCheckResult(
                 status=ModuleStatus.ERROR,
                 days_left=None,
                 fingerprint="ssl_error",
-                message=f"SSL 证书校验失败（{hostname}:{port}）",
-                raw_error=f"SSLCertVerificationError: {exc}",
+                message="SSL 证书校验失败",
+                raw_error=type(exc).__name__,
             )
         except ssl.SSLError as exc:
             return SslCheckResult(
                 status=ModuleStatus.ERROR,
                 days_left=None,
                 fingerprint="ssl_error",
-                message=f"TLS 握手异常（{hostname}:{port}）",
-                raw_error=f"SSLError: {exc}",
+                message="TLS 握手异常",
+                raw_error=type(exc).__name__,
             )
         except Exception as exc:
             return SslCheckResult(
                 status=ModuleStatus.WARN,
                 days_left=None,
                 fingerprint="ssl_check_failed",
-                message=f"SSL 证书读取失败（{hostname}:{port}）",
-                raw_error=f"{type(exc).__name__}: {exc}",
+                message="SSL 证书读取失败",
+                raw_error=type(exc).__name__,
             )
 
         not_after = cert.get("notAfter") if isinstance(cert, dict) else None

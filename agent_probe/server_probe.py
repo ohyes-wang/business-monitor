@@ -8,7 +8,6 @@ import hmac
 import json
 import os
 import platform
-import secrets
 import shutil
 import threading
 import time
@@ -305,6 +304,8 @@ class ProbeHTTPServer(ThreadingHTTPServer):
         verbose: bool = False,
         socket_timeout: float = 5.0,
     ) -> None:
+        if not token.strip():
+            raise ValueError("A probe token is required")
         self.expected_token = token
         self.collector = collector
         self.verbose = verbose
@@ -325,6 +326,9 @@ class _ProbeRequestHandler(BaseHTTPRequestHandler):
         if srv.verbose:
             super().log_message(format, *args)
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        self.log_message("Probe request status=%s bytes=%s", code, size)
+
     def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
@@ -338,13 +342,13 @@ class _ProbeRequestHandler(BaseHTTPRequestHandler):
         srv: ProbeHTTPServer = self.server  # type: ignore[assignment]
         auth = self.headers.get("Authorization")
         if not auth or not auth.startswith("Bearer "):
-            super().log_message("Unauthorized probe request path=%s (missing Bearer)", self.path)
+            super().log_message("Unauthorized metrics request (missing Bearer)")
             self._send_json(401, {"error": "Unauthorized"})
             return False
 
         provided = auth[len("Bearer ") :].strip()
         if not provided or not hmac.compare_digest(provided, srv.expected_token):
-            super().log_message("Forbidden probe request path=%s (invalid token)", self.path)
+            super().log_message("Forbidden metrics request (invalid token)")
             self._send_json(403, {"error": "Forbidden"})
             return False
         return True
@@ -383,21 +387,23 @@ def create_probe_server(
         services=services,
         sample_fn=sample_fn,
     )
-    collector.start()
     server = ProbeHTTPServer(
         (host, port),
         token=token,
         collector=collector,
         verbose=verbose,
     )
+    collector.start()
     return server, collector
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="轻量服务器状态探针")
-    parser.add_argument("--host", default=os.environ.get("PROBE_HOST", "0.0.0.0"))
+    parser.add_argument("--host", default=os.environ.get("PROBE_HOST", "").strip() or "127.0.0.1",
+                        help="绑定地址，默认仅监听 127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PROBE_PORT", "9100")))
-    parser.add_argument("--token", default=os.environ.get("PROBE_TOKEN", ""))
+    parser.add_argument("--token", default=os.environ.get("PROBE_TOKEN", ""),
+                        help="探针鉴权令牌，推荐通过 PROBE_TOKEN 配置")
     parser.add_argument("--interval", type=float, default=float(os.environ.get("PROBE_INTERVAL", "2.0")))
     parser.add_argument("--disk-path", default=os.environ.get("PROBE_DISK_PATH", "/"))
     parser.add_argument("--iface", default=os.environ.get("PROBE_IFACE", ""))
@@ -405,10 +411,11 @@ def main() -> None:
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
+    if not args.host.strip():
+        parser.error("监听地址不能为空。")
     token = args.token.strip()
     if not token:
-        token = secrets.token_urlsafe(24)
-        print(f"[server_probe] 未指定 --token / PROBE_TOKEN，已生成临时 Token: {token}", flush=True)
+        parser.error("请通过 PROBE_TOKEN 或 --token 设置探针令牌。")
 
     services = [s.strip() for s in args.services.split(",") if s.strip()]
     iface = args.iface.strip() or None

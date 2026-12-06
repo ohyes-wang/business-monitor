@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -32,7 +32,7 @@ from backend.plugins.server_node_secrets import (
     clean_secret,
     secret_key,
 )
-from backend.plugins.server_site_check import SiteCheckResult, check_site
+from backend.plugins.server_site_check import SiteCheckResult, check_site, display_site_url
 from backend.plugins.server_ssh_probe import SshProbeError, collect_ssh_resources
 
 _CRED_URL_RE = re.compile(r"(?i)\b((?:https?|socks5h?)://)([^:@/\s]+):([^@/\s]+)@")
@@ -428,7 +428,7 @@ class ServerNodePlugin(BaseMonitorPlugin):
             prefix = f"site_{site.site_id}"
             status = ModuleStatus.WARN if site.failure else ModuleStatus.OK
             metrics.extend([
-                MetricItem(key=f"{prefix}_url", label=f"{label}地址", value=sanitize_text(site.url, secrets)),
+                MetricItem(key=f"{prefix}_url", label=f"{label}地址", value=sanitize_text(display_site_url(site.url), secrets)),
                 MetricItem(
                     key=f"{prefix}_result",
                     label=f"{label}访问状态",
@@ -573,14 +573,14 @@ class ServerNodePlugin(BaseMonitorPlugin):
                 status=ModuleStatus.ERROR,
                 fingerprint="probe_unreachable",
                 alert_msg=f"轻探针请求超时（>{timeout}s）",
-                raw_error=sanitize_text(f"Probe timeout: {exc}", secrets),
+                raw_error=f"Probe timeout: {type(exc).__name__}",
             )
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             return ProbeCheckResult(
                 status=ModuleStatus.ERROR,
                 fingerprint="probe_unreachable",
                 alert_msg="轻探针连接失败",
-                raw_error=sanitize_text(f"Probe HTTP error: {type(exc).__name__}: {exc}", secrets),
+                raw_error=f"Probe HTTP error: {type(exc).__name__}",
             )
 
         if resp.status_code in (401, 403):
@@ -684,7 +684,7 @@ class ServerNodePlugin(BaseMonitorPlugin):
                 status=ModuleStatus.ERROR,
                 fingerprint="tcp_unreachable",
                 alert_msg=f"TCP 端口 {port} 连接超时",
-                raw_error=f"TCP connect timeout {host}:{port} (>{timeout}s)",
+                raw_error=f"TCP connect timeout on port {port} (>{timeout}s)",
             )
         except Exception as exc:
             return TcpCheckResult(
@@ -692,7 +692,7 @@ class ServerNodePlugin(BaseMonitorPlugin):
                 status=ModuleStatus.ERROR,
                 fingerprint="tcp_unreachable",
                 alert_msg=f"TCP 端口 {port} 不可达",
-                raw_error=sanitize_text(f"TCP error {host}:{port}: {type(exc).__name__}: {exc}", secrets),
+                raw_error=f"TCP error on port {port}: {type(exc).__name__}",
             )
         finally:
             if writer is not None:
@@ -785,25 +785,24 @@ class ServerNodePlugin(BaseMonitorPlugin):
                 status=ModuleStatus.ERROR,
                 fingerprint="proxy_timeout",
                 alert_msg=f"代理拨测超时（>{timeout}s）",
-                raw_error=sanitize_text(f"Proxy timeout: {exc}", secrets),
+                raw_error=f"Proxy timeout: {type(exc).__name__}",
             )
         except Exception as exc:
-            err_msg = sanitize_text(f"{type(exc).__name__}: {exc}", secrets)
-            lower = err_msg.lower()
+            lower = sanitize_text(f"{type(exc).__name__}: {exc}", secrets).lower()
             if "407" in lower or "auth" in lower or "username" in lower or "password" in lower:
                 return ProxyCheckResult(
                     enabled=True,
                     status=ModuleStatus.ERROR,
                     fingerprint="proxy_auth_failed",
                     alert_msg="代理协议鉴权失败" if password else "代理要求鉴权，请配置代理账号并录入代理密码",
-                    raw_error=err_msg,
+                    raw_error=f"Proxy auth failed: {type(exc).__name__}",
                 )
             return ProxyCheckResult(
                 enabled=True,
                 status=ModuleStatus.ERROR,
                 fingerprint="proxy_failed",
                 alert_msg=f"代理拨测失败: {type(exc).__name__}",
-                raw_error=err_msg,
+                raw_error=f"Proxy check failed: {type(exc).__name__}",
             )
 
 

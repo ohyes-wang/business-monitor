@@ -5,6 +5,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 from datetime import time
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Any
 
@@ -37,27 +38,27 @@ DEFAULT_MODULES_CONFIG: dict[str, Any] = {
             "module_id": "mock_server_01",
             "type": "mock",
             "category": "server",
-            "name": "香港代理节点 HK-01 (Mock)",
+            "name": "演示数据 · 服务器",
             "enabled": True,
             "poll_interval_sec": 5,
             "timeout_sec": 3,
-            "params": {"initial_status": "ok", "host": "10.0.0.11"},
+            "params": {"initial_status": "ok", "host": "127.0.0.1"},
         },
         {
             "module_id": "mock_website_01",
             "type": "mock",
             "category": "website",
-            "name": "主站售卖官网 (Mock)",
+            "name": "演示数据 · 网站",
             "enabled": True,
             "poll_interval_sec": 6,
             "timeout_sec": 3,
-            "params": {"initial_status": "ok", "url": "https://shop.example.com"},
+            "params": {"initial_status": "ok", "url": "https://example.invalid"},
         },
         {
             "module_id": "mock_agency_01",
             "type": "mock",
             "category": "agency",
-            "name": "上游租号代理后台 A (Mock)",
+            "name": "演示数据 · 经营看板",
             "enabled": True,
             "poll_interval_sec": 8,
             "timeout_sec": 4,
@@ -148,6 +149,23 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return result
 
 
+def is_loopback_ip(host: str) -> bool:
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def _local_server_host(value: Any) -> str:
+    host = value.strip() if isinstance(value, str) else ""
+    if host.lower() == "localhost" or ("%" not in host and is_loopback_ip(host)):
+        return "127.0.0.1"
+    raise ValueError("app.yaml 的 server.host 必须是本机回环地址，请设置为 127.0.0.1。")
+
+
 def load_app_config(config_dir: Path | None = None, base_dir: Path | None = None) -> AppConfig:
     """加载全局与模块配置，缺失时自动从示例模板初始化或安全回退默认值。"""
     root = base_dir or get_project_root()
@@ -213,7 +231,7 @@ def load_app_config(config_dir: Path | None = None, base_dir: Path | None = None
         raise ValueError(f"Invalid storage.retention_days: {raw_ret!r} (must be integer >= 1)")
 
     return AppConfig(
-        host=str(server_cfg.get("host", "127.0.0.1")),
+        host=_local_server_host(server_cfg.get("host", "127.0.0.1")),
         port=port,
         dashboard_hotkey=str(ui_cfg.get("dashboard_hotkey", "Ctrl+Alt+M")),
         sqlite_path=str(storage_cfg.get("sqlite_path", "data/monitor.db")),

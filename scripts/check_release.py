@@ -8,10 +8,11 @@ import json
 import lzma
 import marshal
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import struct
 import subprocess
+from types import CodeType
 import zipfile
 import zlib
 
@@ -20,14 +21,28 @@ PRIVATE_FILE = re.compile(
     r"(?:^|/)agent_probe/(?!server_probe\.py$)|(?:^|/)(?:\.git|data|browser-profiles|chrome-profile|"
     r"playwright-artifacts|webview2-desktop|secrets\.enc|local-run\.json|site-check-before-[^/]+|"
     r"cookies|login data|local state)(?:/|$)|(?:\.sqlite\d?|\.db)(?:[-.][^/]*)?$|"
-    r"\.(?:dpapi|enc|pfx|har|log|env|jsonl)$", re.I,
+    r"\.(?:dpapi|enc|pfx|har|log|jsonl)$|(?:^|/)\.env(?:[.-][^/]*)?$", re.I,
 )
 CREDENTIAL = re.compile(
     rb"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|"
     rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
     rb"https?://[^ \x22\x27<>\r\n]{1,200}[?&](?:token|key|access_token)=[A-Za-z0-9_-]{20,}", re.I,
 )
-MACHINE_PATH = re.compile(rb"[A-Z]:[/\\](?:Users|GitRepos)[/\\][^/\\\s\x00]+[/\\]", re.I)
+MACHINE_PATH = re.compile(
+    rb"[A-Z]:[/\\](?:Users|GitRepos|Projects|Work|Workspace|Dev|Code|Repos)[/\\][^/\\\s\x00|()\[\]\"\x27]+[/\\]|"
+    rb"(?:/Users/|/home/)[^/\s\x00|()\[\]\"\x27]+/",
+    re.I,
+)
+def _local_path_markers(build_paths: list[Path]) -> set[bytes]:
+    paths = [str(ROOT), *(str(path.resolve()) for path in build_paths)]
+    paths.extend(os.environ.get(name, "") for name in ("USERPROFILE", "HOME", "CARGO_HOME"))
+    normalized = [path.strip().rstrip("/\\").lower().replace("\\", "/") for path in paths]
+    return {
+        spelling.encode(encoding)
+        for path in normalized if len(path) >= 4
+        for spelling in (path, path.replace("/", "\\"))
+        for encoding in ("utf-8", "utf-16-le")
+    }
 
 
 def git(*args: str) -> bytes:
@@ -91,6 +106,25 @@ def pyinstaller_entries(binary: bytes):
         position += length
 
 
+def _verify_python_filename(code: CodeType, filename: str, location: str) -> None:
+    if not isinstance(code, CodeType) or PureWindowsPath(code.co_filename).as_posix() != filename:
+        raise ValueError(f"Unexpected embedded Python filename: {location}")
+    for nested in code.co_consts:
+        if isinstance(nested, CodeType):
+            _verify_python_filename(nested, filename, location)
+
+
+def _verify_first_party_pyz(module: str, code: bytes, expected: dict[str, bytes]) -> None:
+    namespace = module.split(".", 1)[0]
+    if namespace not in ("backend", "agent_probe"):
+        return
+    base = module.replace(".", "/")
+    filename = next((name for name in (base + ".py", base + "/__init__.py") if name in expected), None)
+    if filename is None or base == "backend/tests" or base.startswith("backend/tests/"):
+        raise ValueError(f"Unexpected first-party module in installer: {module}")
+    _verify_python_filename(marshal.loads(code), filename, module)
+
+
 def installer_tree(path: Path, expected: dict[str, bytes]):
     payload = list(nsis_blocks(path.read_bytes()))
     for name in ("config/app.example.yaml", "config/modules.example.yaml", "LICENSE", "THIRD_PARTY_LICENSES.txt"):
@@ -102,11 +136,17 @@ def installer_tree(path: Path, expected: dict[str, bytes]):
     for i, block in enumerate(payload):
         yield f"installer/block-{i}", block
     for name, content in pyinstaller_entries(executables[0]):
+        if name == "sidecar_entry":
+            _verify_python_filename(marshal.loads(content), "sidecar_entry.py", name)
+        elif name.replace("\\", "/").startswith(("backend/", "agent_probe/")):
+            raise ValueError(f"Unexpected first-party loose file in sidecar: {name}")
         yield f"installer/sidecar/{name}", content
         if name.endswith(".pyz"):
             offset = int.from_bytes(content[8:12], "big")
             for module, (_, start, size) in marshal.loads(content[offset:]):
-                yield f"installer/python/{module}", zlib.decompress(content[start:start + size]) if size else b""
+                code = zlib.decompress(content[start:start + size]) if size else b""
+                _verify_first_party_pyz(module, code, expected)
+                yield f"installer/python/{module}", code
 
 
 def main():
@@ -116,6 +156,7 @@ def main():
     parser.add_argument("--installer", type=Path)
     parser.add_argument("--source-zip", type=Path)
     parser.add_argument("--release-notes", type=Path, action="append", default=[])
+    parser.add_argument("--build-path", type=Path, action="append", default=[])
     parser.add_argument("--private-markers-file", type=Path, help="Local-only JSON list of strings")
     args = parser.parse_args()
     markers = json.loads(args.private_markers_file.read_bytes()) if args.private_markers_file else []
@@ -124,23 +165,30 @@ def main():
     markers = [marker.lower().encode(encoding) for marker in markers for encoding in ("utf-8", "utf-16-le")]
     errors = []
     upstream_paths = set()
-    profile = os.environ.get("USERPROFILE", "").lower()
-    profile_bytes = [profile.replace("\\", sep).encode() for sep in ("/", "\\")] if profile else []
+    local_markers = _local_path_markers(args.build_path)
 
     def check(location, content, binary=False):
         if not location.startswith("installer/python/") and (PRIVATE_FILE.search(location.replace("\\", "/")) or PurePosixPath(location).name in ("app.yaml", "modules.yaml")):
             errors.append((location, "private file class"))
-        if CREDENTIAL.search(content):
+        lower = content.lower()
+        path_data = lower.replace(b"\0", b"") if binary else lower
+        if CREDENTIAL.search(content) or (binary and CREDENTIAL.search(path_data)):
             errors.append((location, "credential pattern"))
-        path_data = content.replace(b"\0", b"").lower() if binary else content.lower()
-        if MACHINE_PATH.search(path_data):
-            if location.startswith(("installer/sidecar/", "installer/python/")) and not any(
-                marker in path_data for marker in profile_bytes
-            ) and b":\\gitrepos\\" not in path_data:
+        has_local_marker = any(marker in lower or marker in path_data for marker in local_markers)
+        has_gitrepos = b":\\gitrepos\\" in path_data or b":/gitrepos/" in path_data
+        if has_local_marker or MACHINE_PATH.search(path_data):
+            is_first_party = location == "installer/sidecar/sidecar_entry" or location.startswith(
+                ("installer/python/backend", "installer/python/agent_probe")
+            )
+            if (
+                location.startswith(("installer/sidecar/", "installer/python/"))
+                and not is_first_party
+                and not has_local_marker
+                and not has_gitrepos
+            ):
                 upstream_paths.add(location)
             else:
                 errors.append((location, "machine path"))
-        lower = content.lower()
         if any(marker in lower for marker in markers):
             errors.append((location, "private marker"))
 
@@ -152,6 +200,10 @@ def main():
             check(f"commit/{revision}", git("cat-file", "commit", revision))
             for name, content in source_tree(revision):
                 check(name, content)
+        for tag in git("for-each-ref", "--format=%(objecttype) %(objectname)", "refs/tags").decode().splitlines():
+            kind, object_id = tag.split()
+            if kind == "tag":
+                check(f"tag/{object_id}", git("cat-file", "tag", object_id))
     if args.source_zip:
         with zipfile.ZipFile(args.source_zip) as archive:
             files = [item for item in archive.infolist() if not item.is_dir()]

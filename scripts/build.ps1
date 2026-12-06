@@ -24,3 +24,12 @@ try {
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
 }
+
+$config = Get-Content -LiteralPath 'frontend/src-tauri/tauri.conf.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+$rawName = '{0}_{1}_x64-setup.exe' -f $config.productName, $config.version
+$rawPackage = Join-Path $root "frontend\src-tauri\target\release\bundle\nsis\$rawName"
+$releaseDir = Join-Path $root 'build\release'
+[void][System.IO.Directory]::CreateDirectory($releaseDir)
+$releasePackage = Join-Path $releaseDir "business-monitor_$($config.version)_x64-setup.exe"
+Copy-Item -LiteralPath $rawPackage -Destination $releasePackage
+Write-Output "Windows installer: $releasePackage"

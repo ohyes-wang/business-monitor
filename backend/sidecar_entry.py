@@ -4,9 +4,7 @@ import os
 import sys
 
 import uvicorn
-
-from backend.core.config import load_app_config
-from backend.main import create_app
+from yaml import YAMLError
 
 
 def _ensure_std_streams() -> None:
@@ -19,8 +17,13 @@ def _ensure_std_streams() -> None:
 
 def main() -> None:
     _ensure_std_streams()
-    cfg = load_app_config()
-    app = create_app(config=cfg)
+    try:
+        # ASGI 应用在导入时读取运行配置。
+        from backend.main import app
+    except (OSError, ValueError, TypeError, AttributeError, YAMLError):
+        print("无法加载后端配置，请检查 YAML 格式、端口和 server.host（建议使用 127.0.0.1）。", file=sys.stderr)
+        raise SystemExit(2) from None
+    cfg = app.state.config
     log_level = os.environ.get("MONITOR_LOG_LEVEL", "warning")
     uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=log_level, log_config=None)
 

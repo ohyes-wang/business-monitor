@@ -108,7 +108,7 @@ class WebhookNotifier:
     async def _send_one(self, wh: WebhookConfig, event: AlertEvent, module_name: str) -> bool:
         try:
             with _private_request():
-                async with httpx.AsyncClient(timeout=wh.timeout_sec) as client:
+                async with httpx.AsyncClient(timeout=wh.timeout_sec, trust_env=False) as client:
                     response = await client.post(wh.url, json=build_webhook_payload(wh.template, event, module_name))
                     response.raise_for_status()
             return True

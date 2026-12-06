@@ -2,11 +2,33 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 
 _CRED_URL_RE = re.compile(r"(?i)\b((?:https?|socks5h?)://)([^:@/\s]+):([^@/\s]+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
 _COOKIE_HDR_RE = re.compile(r"(?i)\b(Cookie|Set-Cookie)\s*:\s*[^\r\n]+")
+_CREDENTIAL_HEADER = re.compile(
+    r"(?:^|[-_])(?:auth(?:orization|entication)?|cookies?|tokens?|secrets?|password|passwd|"
+    r"credentials?|api[-_]?key|session(?:[-_]?id)?|signature)(?:$|[-_])", re.I,
+)
+
+
+def public_yaml_headers(headers: dict[str, Any]) -> dict[str, str]:
+    return {
+        str(name).strip(): str(value) for name, value in headers.items()
+        if not _CREDENTIAL_HEADER.search(str(name).strip())
+    }
+
+
+def redact_legacy_website_alert(text: str | None) -> str | None:
+    if text:
+        if text.startswith("响应体缺失关键词「"):
+            return "响应体缺少配置的关键词"
+        for label in ("SSL 证书检查超时", "SSL 证书校验失败", "TLS 握手异常", "SSL 证书读取失败"):
+            if text.startswith(label + "（") or "；" + label + "（" in text:
+                return label
+    return text
 
 
 def _expand_secret_tokens(secrets: list[str] | None) -> list[str]:

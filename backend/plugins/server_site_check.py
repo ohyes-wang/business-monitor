@@ -4,7 +4,7 @@ import asyncio
 import ssl
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -20,6 +20,17 @@ class SiteCheckResult:
     http_status: int | None = None
     latency_ms: float | None = None
     failure: str | None = None
+
+
+def display_site_url(url: str, *, https_only: bool = False) -> str:
+    """Display the site without userinfo, query parameters, or fragments."""
+    try:
+        parsed = urlsplit(url)
+        if not parsed.hostname or parsed.scheme not in ({"https"} if https_only else {"http", "https"}):
+            return ""
+        return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
+    except ValueError:
+        return ""
 
 
 def _origin(url: str) -> tuple[str, int] | None:
