@@ -69,6 +69,7 @@ def observe_incidents(
     alerts: list[ModuleSnapshot],
     *,
     plugin_type: str = "",
+    include_server_sites: bool = False,
 ) -> tuple[list[IncidentObservation], set[str]]:
     """Combine business conditions with each independent, freshly checked site."""
     observed = {
@@ -82,7 +83,9 @@ def observe_incidents(
         if alert.status in _INCIDENT_STATUSES
     }
     recovered: set[str] = set()
-    if snapshot.category != ModuleCategory.SERVER or snapshot.status in (ModuleStatus.STALE, ModuleStatus.AUTH_EXPIRED):
+    if not include_server_sites or snapshot.category != ModuleCategory.SERVER or snapshot.status in (
+        ModuleStatus.STALE, ModuleStatus.AUTH_EXPIRED,
+    ):
         return list(observed.values()), recovered
 
     # Scheduler-level failures retain the previous poll's metrics. They cannot resolve a site check.

@@ -216,7 +216,7 @@ def create_app(
                 logger.removeFilter(token_filter)
             outgoing_logger.removeFilter(outgoing_filter)
 
-    app = FastAPI(title="Modular Business Monitor Backend", version="0.1.2", lifespan=lifespan)
+    app = FastAPI(title="Modular Business Monitor Backend", version="0.1.3", lifespan=lifespan)
     app.state.config = app_config
 
     @app.exception_handler(RequestValidationError)

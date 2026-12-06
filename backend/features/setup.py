@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 import yaml
 
 from backend.core.config import AppConfig
-from backend.core.redaction import contains_private_url, nonsecret_header_fields, normalize_key, public_yaml_headers
+from backend.core.redaction import contains_inline_credentials, nonsecret_header_fields, normalize_key, public_yaml_headers
 from backend.plugins.demo_business import DemoFinancePlugin, DemoPricingPlugin
 from backend.plugins.mock_plugin import MockMonitorPlugin
 from backend.core.schema import ModuleCategory
@@ -35,7 +35,6 @@ FILE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}\.py")
 SECRET = re.compile(
     r"(?:^|_)(?:tokens?|password|passwd|pw|pwd|cookies?|secrets?|authorization|credentials?|api_?key)(?:$|_)"
 )
-SECRET_TEXT = re.compile(r"(?i)\b(?:bearer\s+\S+|(?:cookie|set-cookie|authorization)\s*:)")
 MODULE_FIELDS = {
     "module_id", "type", "name", "category", "enabled", "poll_interval_sec", "timeout_sec",
     "parent_server_id", "export_metric_keys", "params",
@@ -117,7 +116,7 @@ def _visible(value: Any) -> Any:
     if isinstance(value, list):
         # Array elements cannot be matched reliably after editing, so omit a mixed array as a whole.
         return _HIDDEN if any(_visible(child) != child for child in value) else value
-    if isinstance(value, str) and (SECRET_TEXT.search(value) or contains_private_url(value)):
+    if isinstance(value, str) and contains_inline_credentials(value):
         return _HIDDEN
     return value
 

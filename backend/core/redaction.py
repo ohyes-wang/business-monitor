@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from base64 import b64decode
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -14,7 +15,9 @@ _CREDENTIAL_HEADER = re.compile(
     r"secrets?|password|passwd|passphrase|pw|pwd|credentials?|(?:api|access|private|secret)?_?keys?|"
     r"session(?:_?id)?|csrf|xsrf|sig(?:nature)?)(?:$|_)"
 )
-_AUTH_HEADER_VALUE = re.compile(r"(?i)\b(?:basic\s+\S+|bearer\s+\S+|(?:cookie|set-cookie|authorization)\s*:)")
+_AUTH_HEADER_VALUE = re.compile(r"(?i)\b(?:bearer\s+\S+|(?:cookie|set-cookie|authorization)\s*:)")
+_BASIC_HEADER = re.compile(r"(?i)\bbasic\s+\S+")
+_BASIC_CREDENTIAL = re.compile(r"(?i)\bbasic\s+([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])")
 
 
 def normalize_key(key: str) -> str:
@@ -47,6 +50,22 @@ def contains_private_url(value: str) -> bool:
     return False
 
 
+def contains_inline_credentials(value: str, *, header: bool = False) -> bool:
+    if _AUTH_HEADER_VALUE.search(value) or contains_private_url(value):
+        return True
+    if header:
+        return bool(_BASIC_HEADER.search(value))
+    for match in _BASIC_CREDENTIAL.finditer(value):
+        encoded = match[1]
+        try:
+            decoded = b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+        except ValueError:
+            continue
+        if b":" in decoded:
+            return True
+    return False
+
+
 def nonsecret_header_fields(headers: dict, secret_headers: Any = ()) -> dict:
     declared = set()
     if isinstance(secret_headers, (list, tuple)):
@@ -55,7 +74,7 @@ def nonsecret_header_fields(headers: dict, secret_headers: Any = ()) -> dict:
     for name, value in headers.items():
         if not isinstance(name, str) or name.strip().casefold() in declared or _credential_name(name):
             continue
-        if isinstance(value, str) and (_AUTH_HEADER_VALUE.search(value) or contains_private_url(value)):
+        if isinstance(value, str) and contains_inline_credentials(value, header=True):
             continue
         public[name] = value
     return public

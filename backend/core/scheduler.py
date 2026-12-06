@@ -701,12 +701,14 @@ class MonitorScheduler:
         snapshot: ModuleSnapshot,
         dismissed_key: str | None,
         alerts: list[ModuleSnapshot] | None = None,
+        *,
+        include_server_sites: bool = False,
     ) -> ModuleSnapshot:
         key = None
         if snapshot.status != ModuleStatus.OK:
             fingerprints = {AlertRouter.snapshot_fingerprint(item) for item in alerts or [snapshot]}
-            if snapshot.category == ModuleCategory.SERVER:
-                observations, _ = observe_incidents(snapshot, alerts or [snapshot])
+            if include_server_sites and snapshot.category == ModuleCategory.SERVER:
+                observations, _ = observe_incidents(snapshot, alerts or [snapshot], include_server_sites=True)
                 fingerprints.update(incident.fingerprint for incident in observations)
             key = alert_key(snapshot.status.value, fingerprints)
         return snapshot.model_copy(update={
@@ -719,7 +721,9 @@ class MonitorScheduler:
     def _set_snapshot(
         self, state: ModuleRuntimeState, snapshot: ModuleSnapshot, alerts: list[ModuleSnapshot] | None = None,
     ) -> ModuleSnapshot:
-        snapshot = self._with_alert_key(snapshot, state.dismissed_alert_key, alerts)
+        snapshot = self._with_alert_key(
+            snapshot, state.dismissed_alert_key, alerts, include_server_sites=not state.plugin.external_plugin,
+        )
         state.snapshot = snapshot
         return snapshot
 
@@ -811,7 +815,9 @@ class MonitorScheduler:
         self, state: ModuleRuntimeState, snapshot: ModuleSnapshot, alerts: list[ModuleSnapshot], *,
         count_observation: bool = True,
     ) -> list[Incident]:
-        observations, recovered = observe_incidents(snapshot, alerts, plugin_type=state.plugin.plugin_type)
+        observations, recovered = observe_incidents(
+            snapshot, alerts, plugin_type=state.plugin.plugin_type, include_server_sites=not state.plugin.external_plugin,
+        )
         state.incident_fingerprints = {item.fingerprint for item in observations}
         sanitized = [item.model_copy(update={
             "message": self._sanitize_error(snapshot.module_id, state.plugin, item.message),

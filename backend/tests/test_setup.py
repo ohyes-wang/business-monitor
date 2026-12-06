@@ -1,3 +1,4 @@
+from base64 import b64encode
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -164,6 +165,31 @@ def test_setup_hides_nested_credentials_and_keeps_them_when_other_fields_change(
             "mixed": params["mixed"],
         }
         assert hidden not in client.get(SETUP).text
+
+
+def test_setup_hides_basic_credentials_and_rejects_new_values(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    stored = config_dir / "modules.yaml"
+    encoded = b64encode(b"sample-user:sample-password").decode()
+    module = dict(module_id="existing", type="mock", name="Fixture", category="custom",
+                  params={"options": {"description": "Basic monitoring", "value": f"bAsIc {encoded}"}})
+    stored.write_text(yaml.safe_dump({"modules": [module]}), encoding="utf-8")
+    with TestClient(create_app(load_app_config(config_dir, tmp_path), local_token=HEADERS["X-Local-Token"]),
+                    headers=HEADERS) as client:
+        inventory = client.get(SETUP)
+        assert encoded not in inventory.text
+        before = stored.read_bytes()
+        module = inventory.json()["modules"][0]
+        assert module["params"] == {"options": {"description": "Basic monitoring"}}
+        draft = dict(module, revision=inventory.json()["revision"], enabled=False, poll_interval_sec=60, timeout_sec=15)
+        unsafe = {"options": [{"description": f"copy of 'Basic {encoded.rstrip('=')}'"}]}
+        created = client.post(SETUP + "/modules", json=dict(draft, module_id="new", params=unsafe))
+        edited = client.put(SETUP + "/modules/existing", json=dict(draft, params=unsafe))
+        assert created.status_code == edited.status_code == 422
+        assert encoded.rstrip("=") not in created.text + edited.text
+        assert stored.read_bytes() == before
+        assert client.post(SETUP + "/modules", json=dict(draft, module_id="normal")).status_code == 201
 
 
 def test_setup_blocks_plaintext_headers_on_create_edit_and_legacy_read(tmp_path):

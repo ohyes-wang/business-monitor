@@ -125,6 +125,50 @@ async def test_external_fingerprint_is_opaque_before_every_output(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_external_server_metrics_do_not_create_derived_incidents(tmp_path, monkeypatch):
+    plugin = DummyPlugin("guest-server", "Guest Server", {"category": "server"})
+    plugin.external_plugin = True
+    site_id = "synthetic-" + "site-private-123"
+    failed = True
+
+    async def poll():
+        data = await DummyPlugin.poll(plugin)
+        data["status"] = "warn" if failed else "ok"
+        if failed:
+            data["summary"].update(
+                alert_fingerprint="availability", alert_level="warn", alert_msg="test warning",
+            )
+        data["detail"]["metrics"] = [
+            {"key": f"site_{site_id}_result", "label": "Custom check", "value": "probe",
+             "status": "warn" if failed else "ok"},
+        ]
+        return data
+
+    monkeypatch.setattr(plugin, "poll", poll)
+    storage = AsyncStorage(tmp_path / "monitor.db")
+    await storage.init()
+    scheduler = MonitorScheduler([plugin], storage, WebSocketHub())
+    try:
+        snapshot = await scheduler.trigger_poll("guest-server")
+        first, = await storage.list_incidents()
+        assert first.fingerprint == snapshot.summary.alert_fingerprint
+        assert site_id not in first.model_dump_json().lower()
+        interval, = await storage.incident_intervals("guest-server", 0, int(time.time()) + 1)
+        assert interval["metric_keys"] == []
+        repeated = await scheduler.trigger_poll("guest-server")
+        assert repeated.summary.alert_key == snapshot.summary.alert_key
+        again, = await storage.list_incidents()
+        assert (again.id, again.occurrences) == (first.id, 2)
+        failed = False
+        await scheduler.trigger_poll("guest-server")
+        recovered, = await storage.list_incidents()
+        assert recovered.id == first.id
+        assert recovered.resolved_at is not None
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
 async def test_legacy_external_fingerprints_migrate_atomically_and_only_once(tmp_path):
     raw = "synthetic-" + "legacy-secret-456"
     plugin = DummyPlugin("removed", "Guest", {"category": "custom", "mode": "auth_expired"})

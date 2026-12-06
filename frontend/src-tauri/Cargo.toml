@@ -1,6 +1,6 @@
 [package]
 name = "jkxt-public"
-version = "0.1.2"
+version = "0.1.3"
 description = "模块化桌面业务监控系统"
 authors = ["ohyes-wang"]
 license = "MIT"
