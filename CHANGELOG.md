@@ -1,9 +1,18 @@
 # 版本记录
 
-## 0.1.3
+仍提供下载的版本列在 [GitHub Releases](https://github.com/ohyes-wang/business-monitor/releases)，附有安装包、源码归档和 SHA-256 清单。
+
+## 0.1.3 · 2026-12-06
+
+首次公开发行，采用 MIT 许可证。[发布说明与下载](https://github.com/ohyes-wang/business-monitor/releases/tag/v0.1.3)
 
 - 插件管理拒绝在普通 JSON 参数中保存 HTTP Basic 凭据，并在配置读取时隐藏已存在的认证值。
 - 内置服务器监控继续从站点指标生成异常记录。外部插件通过快照中的告警字段记录异常，避免将指标键拼入异常指纹和文案。
+
+### 验收
+
+- 使用安装包内的后端在 Windows 隔离目录验收。插件管理新增和编辑时均拒绝假 Basic 凭据。外部插件告警成功去重并正常恢复，SQLite 异常记录与本机 Webhook 均未检出测试标识。
+- 后端 181 项、前端 10 项、桌面 5 项测试通过。已检查源码、可达 Git 历史、安装包及内嵌资源。Windows 安装包未签名，文件哈希见同版校验清单。
 
 ## 0.1.2
 
