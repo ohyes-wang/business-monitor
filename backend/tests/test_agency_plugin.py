@@ -238,8 +238,10 @@ async def test_agency_validation_prod_guard_and_secret_isolation(tmp_path: Path)
                     "endpoint_url": f"http://127.0.0.1:{port}/p1/api/auth-status/overview",
                     "balance_warn": 1500.0,
                     "ticket_warn": 3,
-                    "headers": {"Cookie": "yaml_evil_cookie", "X-Api-Key": "yaml_evil_key"},
-                    "secret_headers": ["Cookie", "X-Api-Key"],
+                    "headers": {"Cookie": "yaml_evil_cookie", "X-Api-Key": "yaml_evil_key",
+                                "X-Private-Key": "fixture-private", "AccessToken": "fixture-access",
+                                "X-Sig": "fixture-sig", "X-Fixture": "fixture-private-alias", "X-Team": "ops"},
+                    "secret_headers": ["Cookie", "X-Api-Key", "x-fixture"],
                     "proxy": {
                         "enabled": True,
                         "protocol": "http",
@@ -253,8 +255,7 @@ async def test_agency_validation_prod_guard_and_secret_isolation(tmp_path: Path)
         )
         assert plugin_prod.poll_interval_sec >= 180
         assert plugin_prod.min_retry_interval_sec >= 180
-        assert "Cookie" not in plugin_prod.headers
-        assert "X-Api-Key" not in plugin_prod.headers
+        assert plugin_prod.headers == {"X-Team": "ops"}
         assert "Cookie" not in plugin_prod.secret_header_names
         assert plugin_prod._resolve_proxy_url() == "http://127.0.0.1:8080"
         plugin_prod.proxy_cfg["enabled"] = False

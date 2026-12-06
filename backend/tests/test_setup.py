@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 import yaml
 
 from backend.core.config import load_app_config
@@ -39,7 +40,7 @@ def test_setup_manages_modules_and_trusted_files(tmp_path, monkeypatch):
         data = {
             "revision": revision, "module_id": "agency-a", "type": "example_agency", "category": "agency",
             "name": "Example", "enabled": True, "poll_interval_sec": 60, "timeout_sec": 15,
-            "params": {"cash": 120},
+            "params": {"cash": 120, "headers": {"余额": {"width": 120}}},
         }
         assert client.post(SETUP + "/modules", json={**data, "params": {"api_key": "fixture"}}).status_code == 422
         response = client.post(SETUP + "/modules", json=data)
@@ -49,6 +50,7 @@ def test_setup_manages_modules_and_trusted_files(tmp_path, monkeypatch):
         data["revision"] = response.json()["revision"]
         assert client.put(SETUP + "/modules/agency-a", json={**data, "name": "Edited", "enabled": False}).status_code == 200
         assert client.get(SETUP).json()["modules"][0]["name"] == "Edited"
+        assert client.get(SETUP).json()["modules"][0]["params"] == data["params"]
         assert yaml.safe_load(stored.read_bytes())["local_metadata"] == "keep"
 
     with TestClient(create_app(load_app_config(config_dir, tmp_path), local_token=HEADERS["X-Local-Token"])) as client:
@@ -157,8 +159,79 @@ def test_setup_hides_nested_credentials_and_keeps_them_when_other_fields_change(
         assert saved["private_metadata"] == hidden
         assert saved["params"] == {
             "url": params["url"],
-            "headers": {"Authorization": hidden, "X-Custom-Label": "edited"},
+            "headers": {"X-Custom-Label": "edited"},
             "options": {"accessToken": hidden},
             "mixed": params["mixed"],
         }
         assert hidden not in client.get(SETUP).text
+
+
+def test_setup_blocks_plaintext_headers_on_create_edit_and_legacy_read(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    stored = config_dir / "modules.yaml"
+    canary = "setup-fictitious-header-value"
+    sensitive = ("X-Access-Key", "X-Private-Key", "X-CSRF", "X-XSRF", "X-Sig", "X-Pwd",
+                 "AuthToken", "AccessToken", "X-ApiKey", "SessionId", "SecretKey", "x-authtoken")
+    params = {
+        "headers": {**dict.fromkeys(sensitive, canary), "X-Demo-Trace": canary, "X-Team": "ops"},
+        "secret_headers": ["x-demo-trace"],
+        "probe_token_secret_key": "probe",
+    }
+    old = dict(module_id="site", type="website", category="website", name="Website",
+               enabled=False, poll_interval_sec=60, timeout_sec=5, params=params)
+    stored.write_text(yaml.safe_dump({"modules": [old]}), encoding="utf-8")
+    config = load_app_config(config_dir, tmp_path)
+    with TestClient(create_app(config, local_token=HEADERS["X-Local-Token"]), headers=HEADERS) as client:
+        inventory = client.get(SETUP)
+        assert canary not in inventory.text
+        draft = inventory.json()["modules"][0]
+        draft["revision"] = inventory.json()["revision"]
+        assert draft["params"]["headers"] == {"X-Team": "ops"}
+
+        before = stored.read_bytes()
+        unsafe_headers = [(name, canary) for name in sensitive] + [
+            ("X-Team", f"Basic {canary}"), ("Referer", f"https://example.invalid/?X-Amz-Signature={canary}"),
+        ]
+        for name, value in unsafe_headers:
+            unsafe = {**draft, "params": {"headers": {name: value}}}
+            for response in (client.post(SETUP + "/modules", json={**unsafe, "module_id": "new"}),
+                             client.put(SETUP + "/modules/site", json=unsafe)):
+                assert response.status_code == 422
+                assert canary not in response.text
+        alias = client.put(SETUP + "/modules/site", json={**draft, "params": {"headers": {"X-Demo-Trace": canary}}})
+        assert alias.status_code == 422
+        assert canary not in alias.text
+        assert stored.read_bytes() == before
+
+        assert client.put(SETUP + "/modules/site", json=draft).status_code == 200
+        assert canary.encode() not in stored.read_bytes()
+        saved = yaml.safe_load(stored.read_bytes())["modules"][0]["params"]
+        assert saved == {**params, "headers": {"X-Team": "ops"}}
+
+
+@pytest.mark.parametrize(("kind", "category", "malformed"), [
+    ("website", "website", ["Authorization: setup-shape-canary"]),
+    ("agency_demo", "agency", "X-Fixture: setup-shape-canary"),
+])
+def test_setup_malformed_http_headers_fail_closed(tmp_path, kind, category, malformed):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    stored = config_dir / "modules.yaml"
+    old = dict(module_id="target", type=kind, category=category, name="Target", enabled=False,
+               poll_interval_sec=30, timeout_sec=5, params={"headers": malformed})
+    stored.write_text(yaml.safe_dump({"modules": [old]}), encoding="utf-8")
+    with TestClient(create_app(load_app_config(config_dir, tmp_path), local_token=HEADERS["X-Local-Token"]),
+                    headers=HEADERS) as client:
+        inventory = client.get(SETUP)
+        assert "setup-shape-canary" not in inventory.text
+        draft = inventory.json()["modules"][0]
+        assert draft["params"] == {}
+        draft["revision"] = inventory.json()["revision"]
+        unsafe = {**draft, "params": {"headers": malformed}}
+        for response in (client.put(SETUP + "/modules/target", json=unsafe),
+                         client.post(SETUP + "/modules", json={**unsafe, "module_id": "new"})):
+            assert response.status_code == 422
+            assert "setup-shape-canary" not in response.text
+        assert client.put(SETUP + "/modules/target", json=draft).status_code == 200
+        assert b"setup-shape-canary" not in stored.read_bytes()

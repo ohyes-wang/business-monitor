@@ -3,21 +3,71 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 
 _CRED_URL_RE = re.compile(r"(?i)\b((?:https?|socks5h?)://)([^:@/\s]+):([^@/\s]+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
 _COOKIE_HDR_RE = re.compile(r"(?i)\b(Cookie|Set-Cookie)\s*:\s*[^\r\n]+")
 _CREDENTIAL_HEADER = re.compile(
-    r"(?:^|[-_])(?:auth(?:orization|entication)?|cookies?|tokens?|secrets?|password|passwd|"
-    r"credentials?|api[-_]?key|session(?:[-_]?id)?|signature)(?:$|[-_])", re.I,
+    r"(?:^|_)(?:auth(?:orization|entication)?|cookies?|(?:access|refresh|auth|id)?_?tokens?|"
+    r"secrets?|password|passwd|passphrase|pw|pwd|credentials?|(?:api|access|private|secret)?_?keys?|"
+    r"session(?:_?id)?|csrf|xsrf|sig(?:nature)?)(?:$|_)"
 )
+_AUTH_HEADER_VALUE = re.compile(r"(?i)\b(?:basic\s+\S+|bearer\s+\S+|(?:cookie|set-cookie|authorization)\s*:)")
 
 
-def public_yaml_headers(headers: dict[str, Any]) -> dict[str, str]:
+def normalize_key(key: str) -> str:
+    key = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
+    key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
+    return re.sub(r"[^a-z0-9]+", "_", key.casefold()).strip("_")
+
+
+def _credential_name(name: str) -> bool:
+    # HTTP 名称不区分大小写；同时识别 AuthToken 等驼峰写法和任意大小写的标准头名。
+    return bool(_CREDENTIAL_HEADER.search(normalize_key(name)) or _CREDENTIAL_HEADER.search(normalize_key(name.casefold())))
+
+
+def contains_private_url(value: str) -> bool:
+    if "://" not in value:
+        return False
+    if _CRED_URL_RE.search(value):
+        return True
+    try:
+        parsed = urlsplit(value)
+        if parsed.username is not None or parsed.password is not None:
+            return True
+        fragment = parsed.fragment.rsplit("?", 1)[-1]
+        for field in (parsed.query, fragment):
+            for key, _ in parse_qsl(field, keep_blank_values=True):
+                if _credential_name(key) or "policy" in normalize_key(key).split("_"):
+                    return True
+    except ValueError:
+        return True
+    return False
+
+
+def nonsecret_header_fields(headers: dict, secret_headers: Any = ()) -> dict:
+    declared = set()
+    if isinstance(secret_headers, (list, tuple)):
+        declared = {str(name).strip().casefold() for name in secret_headers}
+    public = {}
+    for name, value in headers.items():
+        if not isinstance(name, str) or name.strip().casefold() in declared or _credential_name(name):
+            continue
+        if isinstance(value, str) and (_AUTH_HEADER_VALUE.search(value) or contains_private_url(value)):
+            continue
+        public[name] = value
+    return public
+
+
+def public_yaml_headers(headers: Any, secret_headers: Any = ()) -> dict[str, str]:
+    if not isinstance(headers, dict):
+        return {}
     return {
-        str(name).strip(): str(value) for name, value in headers.items()
-        if not _CREDENTIAL_HEADER.search(str(name).strip())
+        name: str(value) for name, value in nonsecret_header_fields(headers, secret_headers).items()
+        if re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+        and isinstance(value, (str, int, float, bool)) and "\r" not in str(value) and "\n" not in str(value)
     }
 
 

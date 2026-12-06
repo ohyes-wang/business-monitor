@@ -31,7 +31,7 @@ from backend.core.secret_store import SecretStore, SystemMasterKeyProvider
 from backend.core.storage import AsyncStorage
 from backend.core.ws_hub import ChannelName, WebSocketHub
 from backend.features.integrations import create_integration_router
-from backend.features.setup import create_setup_router, external_plugin_dir
+from backend.features.setup import BUILTINS, create_setup_router, external_plugin_dir
 from backend.features.demo_history import add_demo_history, has_demo_history
 from backend.features.pricing.routes import PriceService, create_price_router
 
@@ -144,6 +144,7 @@ def create_app(
             plugins=loaded.plugins,
             load_failures=loaded.failures,
             features_for=plugin_features,
+            builtin_plugin_types=set(BUILTINS),
             storage=storage,
             ws_hub=ws_hub,
             alert_router=alert_router,
@@ -172,6 +173,7 @@ def create_app(
                 except asyncio.TimeoutError:
                     try:
                         await storage.cleanup_old_data(app_config.retention_days)
+                        await storage.checkpoint_migrated_fingerprints()
                     except Exception:
                         pass
 
@@ -214,7 +216,7 @@ def create_app(
                 logger.removeFilter(token_filter)
             outgoing_logger.removeFilter(outgoing_filter)
 
-    app = FastAPI(title="Modular Business Monitor Backend", version="0.1.1", lifespan=lifespan)
+    app = FastAPI(title="Modular Business Monitor Backend", version="0.1.2", lifespan=lifespan)
     app.state.config = app_config
 
     @app.exception_handler(RequestValidationError)

@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict
 
+import httpx
 import pytest
 
+from backend.core.alert_router import AlertRouter
+from backend.core.config import WebhookConfig
+from backend.core.notifier import WebhookNotifier
 from backend.core.plugin_base import BaseMonitorPlugin
 from backend.core.scheduler import MonitorScheduler
 from backend.core.schema import ModuleSnapshot, ModuleStatus
@@ -64,6 +70,132 @@ class RecordingPlugin(DummyPlugin):
             {"key": "sample", "label": "样本", "value": str(self.calls), "numeric_value": self.calls},
         ]
         return snapshot
+
+
+@pytest.mark.asyncio
+async def test_external_fingerprint_is_opaque_before_every_output(tmp_path, monkeypatch):
+    plugin = DummyPlugin("guest", "Guest", {"category": "custom"})
+    plugin.external_plugin = True
+    raw_fingerprint = "synthetic-" + "credential-123"
+
+    async def poll():
+        data = await DummyPlugin.poll(plugin)
+        data["status"] = "warn"
+        data["summary"].update(alert_fingerprint=raw_fingerprint, alert_level="warn", alert_msg="test warning")
+        return data
+
+    monkeypatch.setattr(plugin, "poll", poll)
+    deliveries = []
+    notifier = WebhookNotifier([WebhookConfig(name="test", enabled=True, url="http://localhost", template="generic")])
+
+    async def receive(client, url, *, json):
+        deliveries.append(json)
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", receive)
+    db_path = tmp_path / "monitor.db"
+    storage = AsyncStorage(db_path)
+    await storage.init()
+    hub, viewer = WebSocketHub(), FixtureSocket()
+    scheduler = MonitorScheduler([plugin], storage, hub, AlertRouter(storage, notifier, desktop_notify=False))
+    try:
+        await hub.connect(viewer, "detail")
+        snapshot = await scheduler.trigger_poll("guest")
+        opaque = snapshot.summary.alert_fingerprint
+        assert re.fullmatch(r"plugin:[0-9a-f]{64}", opaque)
+        assert raw_fingerprint not in snapshot.model_dump_json()
+        assert (await scheduler.trigger_poll("guest")).summary.alert_fingerprint == opaque
+        assert [event["fingerprint"] for event in deliveries] == [opaque]
+        assert [event.fingerprint for event in await storage.list_alerts()] == [opaque]
+        incident, = await storage.list_incidents()
+        assert (incident.fingerprint, incident.occurrences) == (opaque, 2)
+        frames = [await asyncio.wait_for(viewer.frames.get(), 2) for _ in range(4)]
+        assert raw_fingerprint not in json.dumps(frames + deliveries)
+        assert raw_fingerprint not in (await storage.get_kv("snapshot:guest"))
+        assert all(raw_fingerprint.encode() not in path.read_bytes() for path in tmp_path.glob("monitor.db*"))
+
+        # Hash every plugin-supplied value, even one shaped like a previously generated ID.
+        raw_fingerprint = opaque
+        changed = await scheduler.trigger_poll("guest")
+        assert changed.summary.alert_fingerprint != opaque
+        assert len(deliveries) == 2
+    finally:
+        await hub.disconnect(viewer, "detail")
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_external_fingerprints_migrate_atomically_and_only_once(tmp_path):
+    raw = "synthetic-" + "legacy-secret-456"
+    plugin = DummyPlugin("removed", "Guest", {"category": "custom", "mode": "auth_expired"})
+    plugin.plugin_type = "old_external"
+    storage = AsyncStorage(tmp_path / "monitor.db")
+    await storage.init()
+    try:
+        # Seed the schema using the previous version's behavior, including a pending suspension.
+        original_poll = plugin.poll
+
+        async def legacy_poll():
+            data = await original_poll()
+            data["summary"]["alert_fingerprint"] = raw
+            return data
+
+        plugin.poll = legacy_poll
+        old = MonitorScheduler([plugin], storage, WebSocketHub())
+        old_snapshot = await old.trigger_poll("removed")
+        await storage.set_kv("alert-dismissed:removed", old_snapshot.summary.alert_key)
+        old_incident, = await storage.list_incidents()
+        await storage.insert_alert("builtin", old_snapshot.category, old_incident.level, "balance_warn", "test")
+        async with storage.serialized_read() as db:
+            async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+                assert (await cur.fetchone())[0] == 0
+        assert raw.encode() in storage.db_path.read_bytes()
+        # Simulate interruption between the event update and the remaining migration.
+        async with storage.serialized_read() as db:
+            await db.execute("CREATE TRIGGER stop_migration BEFORE UPDATE OF fingerprint ON incidents "
+                             "BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        with pytest.raises(sqlite3.IntegrityError):
+            await storage.prepare_external_fingerprints("removed")
+        assert await storage.get_kv("external-fingerprint-v1:removed") is None
+        assert {e.fingerprint for e in await storage.list_alerts()} == {raw, "balance_warn"}
+        async with storage.serialized_read() as db:
+            await db.execute("DROP TRIGGER stop_migration")
+
+        # Deleted plugin files still leave a cached type, so startup can migrate their history.
+        empty = MonitorScheduler([], storage, WebSocketHub(), builtin_plugin_types={"mock"})
+        reader = sqlite3.connect(storage.db_path)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT fingerprint FROM incidents").fetchall()
+            await empty.start()
+            assert await storage.get_kv("migration:external-fingerprint-v1:checkpoint")
+        finally:
+            reader.close()
+        await storage.checkpoint_migrated_fingerprints()
+        assert not await storage.get_kv("migration:external-fingerprint-v1:checkpoint")
+        assert all(raw.encode() not in path.read_bytes() for path in tmp_path.glob("monitor.db*"))
+        await empty.stop()
+        migrated, = await storage.list_incidents()
+        opaque = migrated.fingerprint
+        assert re.fullmatch(r"plugin:[0-9a-f]{64}", opaque)
+        assert (migrated.id, migrated.occurrences) == (old_incident.id, old_incident.occurrences)
+        assert {e.fingerprint for e in await storage.list_alerts()} == {opaque, "balance_warn"}
+        for key in ("snapshot:removed", "suspended:removed"):
+            value = await storage.get_kv(key)
+            assert raw not in value and opaque in value
+        plugin.external_plugin = True
+        restored = MonitorScheduler([plugin], storage, WebSocketHub())
+        await restored.start()
+        try:
+            snapshot, = restored.get_snapshots()
+            assert snapshot.summary.alert_fingerprint == opaque
+            assert snapshot.summary.alert_dismissed
+            assert (await restored.trigger_poll("removed", resume=True)).summary.alert_fingerprint == opaque
+            assert [i.id for i in await storage.list_incidents()] == [old_incident.id]
+        finally:
+            await restored.stop()
+    finally:
+        await storage.close()
 
 
 class FixtureSocket:

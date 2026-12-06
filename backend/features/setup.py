@@ -9,13 +9,14 @@ import re
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 import yaml
 
 from backend.core.config import AppConfig
+from backend.core.redaction import contains_private_url, nonsecret_header_fields, normalize_key, public_yaml_headers
 from backend.plugins.demo_business import DemoFinancePlugin, DemoPricingPlugin
 from backend.plugins.mock_plugin import MockMonitorPlugin
 from backend.core.schema import ModuleCategory
@@ -33,9 +34,6 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 FILE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}\.py")
 SECRET = re.compile(
     r"(?:^|_)(?:tokens?|password|passwd|pw|pwd|cookies?|secrets?|authorization|credentials?|api_?key)(?:$|_)"
-)
-SECRET_QUERY = re.compile(
-    r"(?:^|_)(?:auth|access_key(?:_id)?|private_key|sig|signature|key|key_pair_id|policy)(?:$|_)"
 )
 SECRET_TEXT = re.compile(r"(?i)\b(?:bearer\s+\S+|(?:cookie|set-cookie|authorization)\s*:)")
 MODULE_FIELDS = {
@@ -82,39 +80,34 @@ def _ast_types(text: str) -> list[str]:
     })
 
 
-def _normalize_key(key: str) -> str:
-    key = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
-    key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
-    return re.sub(r"[^a-z0-9]+", "_", key.casefold()).strip("_")
-
-
 def _secret_key(key: str) -> bool:
-    key = _normalize_key(key)
+    key = normalize_key(key)
     return not key.endswith(("_secret_key", "_env", "_ref")) and (
         key in {"private_key", "session", "session_id"} or bool(SECRET.search(key))
     )
 
 
-def _visible_url(value: str) -> bool:
-    try:
-        parsed = urlsplit(value)
-        if parsed.username is not None or parsed.password is not None:
-            return False
-        fragment = parsed.fragment.rsplit("?", 1)[-1]
-        for field in (parsed.query, fragment):
-            for key, _ in parse_qsl(field, keep_blank_values=True):
-                normalized = _normalize_key(key)
-                if _secret_key(key) or SECRET_QUERY.search(normalized):
-                    return False
-    except ValueError:
-        return False
-    return True
+def _safe_http_params(plugin_type: str, params: dict) -> dict:
+    if plugin_type not in ("website", "agency_demo") or "headers" not in params:
+        return params
+    headers = params["headers"]
+    if not isinstance(headers, dict):
+        return {key: value for key, value in params.items() if key != "headers"}
+    allowed = public_yaml_headers(headers, params.get("secret_headers"))
+    return {**params, "headers": {name: value for name, value in headers.items() if name in allowed}}
+
+
+def _without_private_headers(params: dict, secret_headers: Any) -> dict:
+    headers = params.get("headers")
+    if not isinstance(headers, dict):
+        return params
+    return {**params, "headers": nonsecret_header_fields(headers, secret_headers)}
 
 
 def _visible(value: Any) -> Any:
     if isinstance(value, dict):
         result = {}
-        for key, child in value.items():
+        for key, child in _without_private_headers(value, value.get("secret_headers")).items():
             if not isinstance(key, str) or _secret_key(key):
                 continue
             visible = _visible(child)
@@ -124,12 +117,16 @@ def _visible(value: Any) -> Any:
     if isinstance(value, list):
         # Array elements cannot be matched reliably after editing, so omit a mixed array as a whole.
         return _HIDDEN if any(_visible(child) != child for child in value) else value
-    if isinstance(value, str) and (SECRET_TEXT.search(value) or ("://" in value and not _visible_url(value))):
+    if isinstance(value, str) and (SECRET_TEXT.search(value) or contains_private_url(value)):
         return _HIDDEN
     return value
 
 
 def _merge_hidden(original: dict, update: dict) -> dict:
+    declared = original.get("secret_headers")
+    if _without_private_headers(update, declared) != update:
+        raise HTTPException(422, "请通过凭据入口修改敏感请求头。")
+    original = _without_private_headers(original, declared)
     result = dict(update)
     for key, old in original.items():
         if not isinstance(key, str) or _secret_key(key):
@@ -174,7 +171,9 @@ def _validate_url(value: Any, label: str, schemes=("http", "https")) -> None:
     raise HTTPException(422, f"{label}必须是有效地址，凭据请单独录入。")
 
 
-def _validate_param_payload(params: dict) -> None:
+def _validate_param_payload(plugin_type: str, params: dict) -> None:
+    if _safe_http_params(plugin_type, params) != params:
+        raise HTTPException(422, "请填写有效的公开请求头，敏感值请通过凭据入口录入。")
     try:
         raw = json.dumps(params, allow_nan=False)
         if len(raw.encode()) > 65536 or _visible(params) != params:
@@ -284,10 +283,13 @@ def create_setup_router(config: AppConfig, verify_token) -> APIRouter:
         with lock:
             revision, document = read_modules()
             try:
-                modules = [
-                    _visible({key: item[key] for key in MODULE_FIELDS if key in item})
-                    for item in document["modules"] if isinstance(item, dict)
-                ]
+                modules = []
+                for item in document["modules"]:
+                    if isinstance(item, dict):
+                        fields = {key: item[key] for key in MODULE_FIELDS if key in item}
+                        if isinstance(fields.get("params"), dict):
+                            fields["params"] = _safe_http_params(item.get("type"), fields["params"])
+                        modules.append(_visible(fields))
             except RecursionError:
                 raise HTTPException(409, "模块配置包含递归引用，请检查 modules.yaml。") from None
             return {
@@ -365,7 +367,7 @@ def create_setup_router(config: AppConfig, verify_token) -> APIRouter:
             return {"ok": True}
 
     def put(req: ModuleInput, replace: bool):
-        _validate_param_payload(req.params)
+        _validate_param_payload(req.type, req.params)
         with lock:
             revision, document = read_modules()
             check_revision(req.revision, revision)
@@ -398,7 +400,7 @@ def create_setup_router(config: AppConfig, verify_token) -> APIRouter:
                 if existing_params is not None and not isinstance(existing_params, dict):
                     raise HTTPException(409, "已有模块参数不是对象，请检查 modules.yaml。")
                 try:
-                    result["params"] = _merge_hidden(existing_params or {}, req.params)
+                    result["params"] = _merge_hidden(_safe_http_params(req.type, existing_params or {}), req.params)
                 except RecursionError:
                     raise HTTPException(409, "模块配置包含递归引用，请检查 modules.yaml。") from None
                 _validate_params(req, result["params"])

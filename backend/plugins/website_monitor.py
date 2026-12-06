@@ -56,7 +56,7 @@ class WebsiteMonitorPlugin(BaseMonitorPlugin):
         self.ssl_warn_days: int = int(params.get("ssl_warn_days", 14))
         self.ssl_error_days: int = int(params.get("ssl_error_days", 3))
         self.ssl_timeout_sec: float = float(params.get("ssl_timeout_sec", 5.0))
-        self.headers = public_yaml_headers(params.get("headers") or {})
+        self.headers = public_yaml_headers(params.get("headers") or {}, params.get("secret_headers"))
 
     async def _get_site(self, client: httpx.AsyncClient) -> httpx.Response:
         response = await client.get(self.url, headers=self.headers)

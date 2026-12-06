@@ -7,7 +7,6 @@ import math
 import random
 import time
 from dataclasses import dataclass, field
-from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from pydantic import BaseModel, Field
@@ -16,6 +15,7 @@ from backend.core.alert_router import AlertRouter
 from backend.core.business_metrics import AgencyBusinessMetrics, VALID_STATUSES, business_warnings, read_agency_business_metrics
 from backend.core.incidents import observe_incidents, unverified_warnings
 from backend.core.plugin_base import ActionPreparationError, BaseMonitorPlugin
+from backend.core.plugin_fingerprints import alert_key, external_fingerprint
 from backend.core.redaction import redact_legacy_website_alert, sanitize_agency_text
 from backend.core.schema import (
     ActionInputType,
@@ -89,6 +89,7 @@ class MonitorScheduler:
         max_backoff_sec: float = 60.0,
         load_failures: list[PluginLoadFailure] | None = None,
         features_for: Callable[[BaseMonitorPlugin], list[str]] | None = None,
+        builtin_plugin_types: set[str] | None = None,
     ) -> None:
         self.storage = storage
         self.ws_hub = ws_hub
@@ -97,6 +98,8 @@ class MonitorScheduler:
         self.base_backoff_sec = base_backoff_sec
         self.max_backoff_sec = max_backoff_sec
         self._features_for = features_for
+        self._builtin_plugin_types = builtin_plugin_types
+        self._fingerprint_salts: dict[str, bytes] = {}
 
         self._states: dict[str, ModuleRuntimeState] = {
             p.module_id: ModuleRuntimeState(plugin=p) for p in plugins
@@ -133,6 +136,15 @@ class MonitorScheduler:
         if self._running:
             return
         self._running = True
+        external_ids = {module_id for module_id, state in self._states.items() if state.plugin.external_plugin}
+        if self._builtin_plugin_types is not None:
+            # A removed or disabled plugin can still have a visible incident or alert history.
+            historical_types = await self.storage.historical_plugin_types()
+            external_ids.update(module_id for module_id, kind in historical_types.items()
+                                if kind not in self._builtin_plugin_types and module_id not in self._states)
+        for module_id in external_ids:
+            self._fingerprint_salts[module_id] = await self.storage.prepare_external_fingerprints(module_id)
+        await self.storage.checkpoint_migrated_fingerprints()
         saved_mute = await self.storage.get_kv("global_muted_until")
         if saved_mute:
             try:
@@ -413,6 +425,8 @@ class MonitorScheduler:
                     raise ValueError("采集快照的模块 ID 或分类与配置不符")
                 snapshot = self._with_plugin_declarations(plugin, snapshot)
                 if plugin.external_plugin:
+                    if module_id not in self._fingerprint_salts:
+                        self._fingerprint_salts[module_id] = await self.storage.prepare_external_fingerprints(module_id)
                     snapshot = self._redact_external_snapshot(plugin, snapshot)
                 snapshot, alerts_to_evaluate = self._apply_business_warnings(plugin, snapshot)
                 fresh_metrics = True
@@ -633,6 +647,11 @@ class MonitorScheduler:
 
         clean(data, ("name",))
         clean(data["summary"], ("badge_label", "badge_value", "sub_text", "alert_msg"))
+        fingerprint = snapshot.summary.alert_fingerprint
+        data["summary"]["alert_fingerprint"] = (
+            external_fingerprint(self._fingerprint_salts[plugin.module_id], fingerprint)
+            if fingerprint and fingerprint.strip() else None
+        )
         clean(data["detail"], ("raw_error",))
         if data["detail"]["site_check"]:
             clean(data["detail"]["site_check"], ("url",))
@@ -689,8 +708,7 @@ class MonitorScheduler:
             if snapshot.category == ModuleCategory.SERVER:
                 observations, _ = observe_incidents(snapshot, alerts or [snapshot])
                 fingerprints.update(incident.fingerprint for incident in observations)
-            identity = json.dumps([snapshot.status.value, *sorted(fingerprints)])
-            key = sha256(identity.encode()).hexdigest()
+            key = alert_key(snapshot.status.value, fingerprints)
         return snapshot.model_copy(update={
             "summary": snapshot.summary.model_copy(update={
                 "alert_key": key,

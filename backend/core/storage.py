@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import secrets
 import time
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -11,11 +13,13 @@ from typing import Optional
 import aiosqlite
 
 from backend.core.history_plot import plot_history
+from backend.core.plugin_fingerprints import migrate_cached_fingerprints, migrate_fingerprint
 from backend.core.redaction import redact_legacy_website_alert
 from backend.core.schema import AlertEvent, AlertLevel, Incident, IncidentObservation, MetricItem, ModuleCategory
 
 
 _INCIDENT_CENTER_CLEARED_THROUGH = "incident_center:cleared_through_id"
+_FINGERPRINT_CHECKPOINT = "migration:external-fingerprint-v1:checkpoint"
 
 
 def _event_fields(row: aiosqlite.Row) -> dict:
@@ -486,6 +490,76 @@ class AsyncStorage:
         async with db.execute("SELECT value FROM app_kv WHERE key = ?", (key,)) as cursor:
             row = await cursor.fetchone()
         return str(row["value"]) if row else None
+
+    async def historical_plugin_types(self) -> dict[str, str]:
+        db = self._require_db()
+        async with db.execute("""
+            SELECT substr(key, 10), json_extract(value, '$.plugin_type') FROM app_kv
+            WHERE key GLOB 'snapshot:*' AND json_valid(value)
+        """) as cursor:
+            return {module_id: kind for module_id, kind in await cursor.fetchall() if isinstance(kind, str) and kind}
+
+    async def prepare_external_fingerprints(self, module_id: str) -> bytes:
+        """Migrate only this module's fingerprint fields and retain its salt for future polls."""
+        marker = f"external-fingerprint-v1:{module_id}"
+        async with self._write() as db:
+            # The salt and transformed rows must become visible together, including on retry.
+            await db.execute("BEGIN IMMEDIATE")
+            stored = await self.get_kv(marker)
+            if stored:
+                return bytes.fromhex(stored)
+            salt = secrets.token_bytes(32)
+            changed = False
+            await db.execute("PRAGMA secure_delete = ON")
+            for table in ("alert_events", "incidents"):
+                async with db.execute(f"SELECT DISTINCT fingerprint FROM {table} WHERE module_id = ?", (module_id,)) as cur:
+                    old_values = [row[0] for row in await cur.fetchall()]
+                for old in old_values:
+                    new = migrate_fingerprint(salt, old)
+                    if new != old:
+                        await db.execute(f"UPDATE {table} SET fingerprint = ? WHERE module_id = ? AND fingerprint = ?",
+                                         (new, module_id, old))
+                        changed = True
+            now = int(time.time())
+            for prefix in ("snapshot", "suspended"):
+                key = f"{prefix}:{module_id}"
+                raw = await self.get_kv(key)
+                try:
+                    cache = json.loads(raw or "null")
+                except ValueError:
+                    continue
+                if not isinstance(cache, dict):
+                    continue
+                updated, dismissal = migrate_cached_fingerprints(salt, cache)
+                if not updated:
+                    continue
+                if dismissal:
+                    old_key, new_key = dismissal
+                    await db.execute("UPDATE app_kv SET value = ? WHERE key = ? AND value = ?",
+                                     (new_key, f"alert-dismissed:{module_id}", old_key))
+                await self._upsert_kv(db, key, json.dumps(cache, ensure_ascii=False), now)
+                changed = True
+            await self._upsert_kv(db, marker, salt.hex(), now)
+            if changed:
+                await self._upsert_kv(db, _FINGERPRINT_CHECKPOINT, "1", now)
+        return salt
+
+    async def checkpoint_migrated_fingerprints(self) -> None:
+        async with self._write() as db:
+            if not await self.get_kv(_FINGERPRINT_CHECKPOINT):
+                return
+            async with db.execute("PRAGMA busy_timeout") as cur:
+                timeout = (await cur.fetchone())[0]
+            try:
+                await db.execute("PRAGMA busy_timeout = 0")
+                async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+                    busy = (await cur.fetchone())[0]
+                if not busy:
+                    await db.execute("DELETE FROM app_kv WHERE key = ?", (_FINGERPRINT_CHECKPOINT,))
+            except aiosqlite.OperationalError:
+                logging.getLogger(__name__).warning("SQLite fingerprint migration checkpoint deferred")
+            finally:
+                await db.execute(f"PRAGMA busy_timeout = {int(timeout)}")
 
     async def set_kv(self, key: str, value: str) -> None:
         async with self._write() as db:

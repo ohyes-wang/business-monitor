@@ -10,7 +10,7 @@ from urllib.parse import quote, urljoin, urlparse, urlunparse
 import httpx
 
 from backend.core.plugin_base import AgencyAuthExpiredError, BaseMonitorPlugin
-from backend.core.redaction import sanitize_agency_text
+from backend.core.redaction import public_yaml_headers, sanitize_agency_text
 from backend.core.schema import (
     ActionInputType,
     AlertLevel,
@@ -24,18 +24,6 @@ from backend.core.schema import (
     ModuleStatus,
     ModuleSummary,
 )
-
-_FORBIDDEN_YAML_HEADERS = {
-    "cookie",
-    "set-cookie",
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "x-auth-token",
-    "x-access-token",
-    "x-csrf-token",
-}
-
 
 @dataclass
 class AgencyPollData:
@@ -84,11 +72,7 @@ class BaseAgencyPlugin(BaseMonitorPlugin):
         self.ticket_warn: int = int(params.get("ticket_warn", 3))
 
         # 过滤掉 YAML headers 中可能存在的敏感头，强制敏感头走 SecretStore 托管
-        self.headers: dict[str, str] = {
-            str(k): str(v)
-            for k, v in (params.get("headers") or {}).items()
-            if str(k).strip().lower() not in _FORBIDDEN_YAML_HEADERS
-        }
+        self.headers = public_yaml_headers(params.get("headers") or {}, params.get("secret_headers"))
         # secret_headers 禁止覆盖 Cookie（Cookie 来源锁定为 SecretStore key="cookie"）
         self.secret_header_names: list[str] = [
             str(x).strip()

@@ -243,12 +243,16 @@ async def test_custom_headers_stop_at_first_origin_change(monkeypatch, foreign_o
         "X-Team": "fixture-team", "User-Agent": "fixture-agent", "Host": "virtual.example.test",
         "aUtHoRiZaTiOn": "fixture-credential", "COOKIE": "fixture-cookie",
         "X-Api-KEY": "fixture-key", "X-Private-Token": "fixture-token",
+        "X-Access-Key": "fixture-access", "X-CSRF": "fixture-csrf", "SecretKey": "fixture-secret",
+        "X-Instrument": "Bearer fixture-instrument",
+        "Referer": "https://example.invalid/?X-Goog-Signature=fixture-signed",
     }
     snapshot = await _make_website_plugin(start + "/start", headers=headers, check_ssl=False).poll()
     assert snapshot["status"] == "ok"
     assert [r.url.path for r in requests] == ["/start", "/within", "/away", "/again", "/return"]
     for request in requests:
-        assert not {"authorization", "cookie", "x-api-key", "x-private-token"} & set(request.headers)
+        assert not {"authorization", "cookie", "x-api-key", "x-private-token", "x-access-key",
+                    "x-csrf", "secretkey", "x-instrument", "referer"} & set(request.headers)
     for request in requests[:2]:
         assert request.headers["x-team"] == "fixture-team"
         assert request.headers["user-agent"] == "fixture-agent"
